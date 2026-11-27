@@ -8,6 +8,8 @@ import app from '../backend.js';
 import { localFallbackStore } from '../server/localFallbackStore.js';
 import { adminRiskStore, isProtectedAdminUser } from '../server/adminRiskStore.js';
 import { getSupabaseConfig, isJwtKey } from '../src/services/supabaseService.js';
+import { marketEngine } from '../server/marketEngine.js';
+import { marketDataProvider, MarketDataProviderService } from '../src/services/marketDataProvider.js';
 
 async function runTests() {
   console.log('--- Starting API Route & Auth Verification Tests ---');
@@ -1046,10 +1048,211 @@ async function runTests() {
       fs.rmSync(tmpCompileDir, { recursive: true, force: true });
     }
 
+    // Test 16: Continuous SSE streaming (without global loop / serverless parity), no-store snapshot headers & client stall/offline fallback
+    console.log('\n[Test 16] Testing continuous market stream (serverless parity), no-store snapshot headers & client watchdog fallback...');
+    marketEngine.stopLoop();
+    assert.strictEqual(marketEngine.isLoopActive(), false);
+
+    const snapHeadersRes = await fetch(`${baseUrl}/api/market/snapshot?symbol=R_100`);
+    assert.strictEqual(snapHeadersRes.status, 200);
+    const snapCacheControl = snapHeadersRes.headers.get('cache-control') || '';
+    assert.ok(snapCacheControl.includes('no-store'), `Expected Cache-Control no-store on snapshot, got ${snapCacheControl}`);
+
+    // Verify /api/market/stream emits init + >= 2 live tick events even when global tick loop is off
+    const sseController = new AbortController();
+    const sseTimeout = setTimeout(() => sseController.abort(), 4500);
+    const sseRes = await fetch(`${baseUrl}/api/market/stream`, { signal: sseController.signal });
+    assert.strictEqual(sseRes.status, 200);
+    const sseReader = sseRes.body!.getReader();
+    const decoder = new TextDecoder();
+    let sseBuffer = '';
+    let tickCount = 0;
+    try {
+      while (tickCount < 2) {
+        const { value, done } = await sseReader.read();
+        if (value) {
+          sseBuffer += decoder.decode(value, { stream: true });
+          const matches = sseBuffer.match(/event: tick/g);
+          tickCount = matches ? matches.length : 0;
+        }
+        if (done) break;
+      }
+    } catch (err: any) {
+      if (err?.name !== 'AbortError') throw err;
+    } finally {
+      clearTimeout(sseTimeout);
+      sseController.abort();
+      try {
+        await sseReader.cancel();
+      } catch {
+        // ignore abort cancel
+      }
+    }
+    assert.ok(sseBuffer.includes('event: init'), 'Expected SSE stream to send init event');
+    assert.ok(tickCount >= 2, `Expected >= 2 live SSE tick events without global timer, got ${tickCount}`);
+
+    // Verify client MarketDataProviderService recovers from stalled OPEN EventSource & offline snapshots
+    const prevGlobalWindow = (globalThis as any).window;
+    const prevGlobalEventSource = (globalThis as any).EventSource;
+    const prevGlobalFetch = globalThis.fetch;
+    try {
+      class StalledEventSource {
+        static OPEN = 1;
+        static CLOSED = 2;
+        readyState = 1;
+        onopen: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        addEventListener() {}
+        close() {
+          this.readyState = 2;
+        }
+      }
+      (globalThis as any).window = {
+        addEventListener() {},
+        removeEventListener() {},
+        localStorage: undefined,
+      };
+      (globalThis as any).EventSource = StalledEventSource;
+
+      // Subcase A: Stalled SSE (OPEN, 0 ticks) -> falls back to live server snapshots
+      let fakeEpoch = Math.floor(Date.now() / 1000) * 1000 - 10000;
+      let fakeQuote = 6124.5;
+      let simulateOffline = false;
+      globalThis.fetch = (async () => {
+        if (simulateOffline) {
+          return new Response(JSON.stringify({ error: 'offline' }), { status: 503 });
+        }
+        fakeEpoch += 1000;
+        fakeQuote = Number((fakeQuote + 1.25).toFixed(2));
+        return new Response(
+          JSON.stringify({
+            symbol: 'R_100',
+            currentQuote: fakeQuote,
+            direction: 'up',
+            lastDigit: Number(fakeQuote.toFixed(2).slice(-1)),
+            lastTickEpoch: fakeEpoch,
+            serverTime: Date.now(),
+            ticks: [
+              {
+                epoch: fakeEpoch,
+                quote: fakeQuote,
+                symbol: 'R_100',
+                direction: 'up',
+                lastDigit: Number(fakeQuote.toFixed(2).slice(-1)),
+              },
+            ],
+            candles: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }) as typeof fetch;
+
+      const provider = new MarketDataProviderService({ autoStart: false });
+      const receivedQuotes: number[] = [];
+      const secondaryQuotes: number[] = [];
+      const candleUpdates: number[] = [];
+      const lateHistoryTicks: number[] = [];
+
+      // Observer 1 throws -> must never break Observers 2, 3, 4
+      const unsubThrowing = provider.subscribeToTicks(() => {
+        throw new Error('Intentional observer failure');
+      });
+      // Observer 2 self-unsubscribes after first tick -> sibling observers keep receiving
+      let unsubSelf: () => void = () => {};
+      unsubSelf = provider.subscribeToTicks((t) => {
+        secondaryQuotes.push(t.quote);
+        unsubSelf();
+      });
+      const unsubTestTick = provider.subscribeToTicks((t) => receivedQuotes.push(t.quote));
+      const unsubCandles = provider.subscribeToCandles((c) => candleUpdates.push(c.length));
+
+      await provider.runWatchdogCycle();
+      await provider.runWatchdogCycle();
+      assert.ok(receivedQuotes.length >= 2, `Expected stalled-SSE watchdog polling to deliver >=2 ticks, got ${receivedQuotes.length}`);
+      assert.strictEqual(secondaryQuotes.length, 1, 'Self-unsubscribing observer should receive exactly 1 tick');
+      assert.notStrictEqual(receivedQuotes[0], receivedQuotes[receivedQuotes.length - 1], 'Poll fallback quotes must advance');
+      assert.ok(candleUpdates.length >= 2, 'Concurrent candle observers must receive live candle updates');
+
+      // Late concurrent observer subscribing to history receives cached ticks immediately via microtask
+      const unsubLateHistory = provider.subscribeToHistory((_sym, ticks) => {
+        lateHistoryTicks.push(ticks.length);
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      assert.ok(lateHistoryTicks.length >= 1 && lateHistoryTicks[0] >= 2, 'Late history observer must receive cached ticks');
+      assert.ok(provider.getHealthSnapshot().observers.total >= 3, 'Health snapshot must track active concurrent observers');
+
+      // Subcase B: Backend becomes unavailable -> local continuity keeps ticks moving after 2 cycles
+      simulateOffline = true;
+      const beforeOfflineCount = receivedQuotes.length;
+      await provider.runWatchdogCycle(); // stale #1
+      await provider.runWatchdogCycle(); // stale #2 -> engages local continuity + emits tick
+      await provider.runWatchdogCycle(); // local continuity tick
+      assert.ok(
+        receivedQuotes.length >= beforeOfflineCount + 2,
+        `Expected local continuity fallback to keep advancing ticks when server offline (got ${receivedQuotes.length - beforeOfflineCount})`
+      );
+
+      // Subcase C: Custom WebSocket stale detection closes dead socket & triggers reconnect
+      const prevGlobalWebSocket = (globalThis as any).WebSocket;
+      const realDateNow = Date.now;
+      try {
+        let wsInstances = 0;
+        let closedSockets = 0;
+        class MockStaleWebSocket {
+          static OPEN = 1;
+          static CLOSED = 3;
+          readyState = 1;
+          onopen: (() => void) | null = null;
+          onmessage: ((e: any) => void) | null = null;
+          onerror: (() => void) | null = null;
+          onclose: (() => void) | null = null;
+          constructor(_url: string) {
+            wsInstances += 1;
+            queueMicrotask(() => this.onopen?.());
+          }
+          send() {}
+          close() {
+            if (this.readyState !== 3) {
+              this.readyState = 3;
+              closedSockets += 1;
+            }
+          }
+        }
+        (globalThis as any).WebSocket = MockStaleWebSocket;
+        provider.configureProvider({ providerType: 'custom_ws', customWsUrl: 'wss://example.test/ws', reconnectIntervalMs: 25 });
+        await new Promise((r) => setTimeout(r, 10));
+        assert.strictEqual(wsInstances, 1, 'Expected initial custom WebSocket connection');
+
+        // Advance Date.now past WS_STALE_THRESHOLD_MS (6000ms) -> watchdog closes stale socket & schedules reconnect
+        Date.now = () => realDateNow() + 7500;
+        await provider.runWatchdogCycle();
+        Date.now = realDateNow;
+        assert.strictEqual(closedSockets, 1, 'Expected watchdog to close stale WebSocket socket');
+
+        await new Promise((r) => setTimeout(r, 50));
+        assert.ok(wsInstances >= 2, `Expected stale WebSocket reconnect attempt, got ${wsInstances}`);
+      } finally {
+        Date.now = realDateNow;
+        (globalThis as any).WebSocket = prevGlobalWebSocket;
+      }
+
+      unsubThrowing();
+      unsubTestTick();
+      unsubCandles();
+      unsubLateHistory();
+      provider.disconnect();
+    } finally {
+      (globalThis as any).window = prevGlobalWindow;
+      (globalThis as any).EventSource = prevGlobalEventSource;
+      globalThis.fetch = prevGlobalFetch;
+    }
+    console.log('✓ Serverless-parity SSE ticks, snapshot no-store headers, concurrent observers, stale WS/SSE reconnection & offline continuity verified!');
+
     console.log('\n========================================');
     console.log('All API, Auth, Risk Protection & UI tests PASSED!');
     console.log('========================================\n');
   } finally {
+    marketDataProvider.disconnect();
     if (createdTestUserId) {
       localFallbackStore.deleteUser(createdTestUserId);
     }

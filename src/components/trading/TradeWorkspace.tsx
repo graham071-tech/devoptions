@@ -382,10 +382,18 @@ export const TradeWorkspace: React.FC<TradeWorkspaceProps> = ({
 
     const hydrateFromTicks = (points: PricePoint[], lastDirection?: 'up' | 'down' | 'flat') => {
       if (points.length === 0) return;
+      const latestIncomingTime = points[points.length - 1].time;
+      if (
+        priceBufferRef.current.length > 0 &&
+        latestTickEpochRef.current > 0 &&
+        latestIncomingTime < latestTickEpochRef.current
+      ) {
+        return;
+      }
       const prices = points.map((pt) => pt.price);
       priceBufferRef.current = prices;
       botPriceBufferRef.current = prices;
-      latestTickEpochRef.current = points[points.length - 1].time;
+      latestTickEpochRef.current = latestIncomingTime;
       setPriceHistory(points);
       setRecentQuotes(prices);
       setCurrentQuote(prices[prices.length - 1]);
@@ -408,14 +416,19 @@ export const TradeWorkspace: React.FC<TradeWorkspaceProps> = ({
     const unsubTick = derivWsService.subscribeToTicks((tick: Tick) => {
       if (tick.symbol !== selectedMarket.symbol) return;
 
-      latestTickEpochRef.current = tick.epoch || Date.now();
+      const tickEpoch = tick.epoch || Date.now();
+      if (latestTickEpochRef.current > 0 && tickEpoch <= latestTickEpochRef.current) {
+        return;
+      }
+
+      latestTickEpochRef.current = tickEpoch;
       setCurrentQuote(tick.quote);
       setTickDirection(tick.direction);
 
       const nextBuffer = [...priceBufferRef.current, tick.quote].slice(-200);
       priceBufferRef.current = nextBuffer;
 
-      setPriceHistory((prev) => [...prev, { time: tick.epoch || Date.now(), price: tick.quote }].slice(-200));
+      setPriceHistory((prev) => [...prev, { time: tickEpoch, price: tick.quote }].slice(-200));
       setRecentQuotes((prev) => [...prev, tick.quote].slice(-150));
     });
 

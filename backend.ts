@@ -3302,6 +3302,10 @@ app.post('/api/paynecta/webhook', async (req: Request, res: Response) => {
 // 12. PERSISTENT MARKET ENGINE ENDPOINTS
 app.get('/api/market/snapshot', async (req: Request, res: Response) => {
   try {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+
     await marketEngine.ensureUpToDate();
     const symbol = typeof req.query.symbol === 'string' ? req.query.symbol.trim() : '';
     const atEpochRaw = Number(req.query.atEpoch);
@@ -3343,40 +3347,83 @@ app.get('/api/market/snapshot', async (req: Request, res: Response) => {
 app.get('/api/market/stream', async (req: Request, res: Response) => {
   await marketEngine.ensureUpToDate();
 
-  res.setHeader('Content-Type', 'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-store, no-transform');
+  res.setHeader('Pragma', 'no-cache');
   res.setHeader('Connection', 'keep-alive');
   res.setHeader('X-Accel-Buffering', 'no');
   req.socket?.setTimeout?.(0);
   res.flushHeaders?.();
 
-  const initialFrame = {
-    serverTime: Date.now(),
-    ticks: marketEngine.getAllLatestTicks(),
-  };
-  res.write(`event: init\ndata: ${JSON.stringify(initialFrame)}\n\n`);
+  let closed = false;
+  let keepAlive: ReturnType<typeof setInterval> | null = null;
+  let streamDriverTimer: ReturnType<typeof setInterval> | null = null;
+  let unsub: (() => void) | null = null;
 
-  const unsub = marketEngine.subscribe((frame) => {
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    if (keepAlive) {
+      clearInterval(keepAlive);
+      keepAlive = null;
+    }
+    if (streamDriverTimer) {
+      clearInterval(streamDriverTimer);
+      streamDriverTimer = null;
+    }
+    if (unsub) {
+      unsub();
+      unsub = null;
+    }
+  };
+
+  try {
+    res.write(': connected\n\n');
+    const initialFrame = {
+      serverTime: Date.now(),
+      ticks: marketEngine.getAllLatestTicks(),
+    };
+    res.write(`event: init\ndata: ${JSON.stringify(initialFrame)}\n\n`);
+  } catch {
+    cleanup();
+    return;
+  }
+
+  unsub = marketEngine.subscribe((frame) => {
+    if (closed) return;
     try {
       res.write(`event: tick\ndata: ${JSON.stringify(frame)}\n\n`);
     } catch {
-      unsub();
+      cleanup();
     }
   });
 
-  const keepAlive = setInterval(() => {
+  // In serverless environments (e.g. Vercel) where global background timers are skipped,
+  // drive aligned 1-second steps cleanly while an SSE stream client is actively listening.
+  if (!marketEngine.isLoopActive()) {
+    streamDriverTimer = setInterval(() => {
+      if (closed) return;
+      marketEngine.stepAllToNow();
+    }, 500);
+    if (typeof streamDriverTimer.unref === 'function') {
+      streamDriverTimer.unref();
+    }
+  }
+
+  keepAlive = setInterval(() => {
+    if (closed) return;
     try {
       res.write(': keepalive\n\n');
     } catch {
-      clearInterval(keepAlive);
-      unsub();
+      cleanup();
     }
-  }, 20000);
+  }, 15000);
+  if (typeof keepAlive.unref === 'function') {
+    keepAlive.unref();
+  }
 
-  req.on('close', () => {
-    clearInterval(keepAlive);
-    unsub();
-  });
+  req.on('close', cleanup);
+  req.on('error', cleanup);
 });
 
 // 13. HEALTH CHECK

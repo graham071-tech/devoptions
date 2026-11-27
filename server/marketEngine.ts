@@ -102,8 +102,10 @@ class ServerMarketEngine {
   private tickTimer: ReturnType<typeof setInterval> | null = null;
   private initialized = false;
   private remoteSyncAttempted = false;
+  private hydratedFromPersistedOrRemote: Set<string> = new Set();
   private ticksSinceDiskSave = 0;
   private ticksSinceRemoteSave = 0;
+  private lastRemoteSaveAt = 0;
   private remoteSaveInFlight = false;
   private shutdownHookRegistered = false;
 
@@ -344,6 +346,7 @@ class ServerMarketEngine {
         };
         this.catchUpInstrument(hydrated, market, nowAligned);
         this.instruments.set(market.symbol, hydrated);
+        this.hydratedFromPersistedOrRemote.add(market.symbol);
       } else {
         this.instruments.set(market.symbol, this.createFreshInstrument(market, nowAligned));
       }
@@ -380,6 +383,10 @@ class ServerMarketEngine {
     }
   }
 
+  public isLoopActive(): boolean {
+    return Boolean(this.tickTimer);
+  }
+
   public stopLoop() {
     if (this.tickTimer) {
       clearInterval(this.tickTimer);
@@ -403,7 +410,8 @@ class ServerMarketEngine {
         const remote = row.state as PersistentInstrumentState | undefined;
         if (!remote || !remote.symbol || !Number.isFinite(remote.lastQuote)) continue;
         const local = this.instruments.get(remote.symbol);
-        if (!local || Number(remote.lastTickEpoch) > Number(local.lastTickEpoch)) {
+        const alreadyPersistedLocally = this.hydratedFromPersistedOrRemote.has(remote.symbol);
+        if (!local || !alreadyPersistedLocally || Number(remote.lastTickEpoch) > Number(local.lastTickEpoch)) {
           const market = this.getMarketMeta(remote.symbol);
           const hydrated: PersistentInstrumentState = {
             ...remote,
@@ -412,6 +420,7 @@ class ServerMarketEngine {
           };
           this.catchUpInstrument(hydrated, market, nowAligned);
           this.instruments.set(remote.symbol, hydrated);
+          this.hydratedFromPersistedOrRemote.add(remote.symbol);
           updatedAny = true;
         }
       }
@@ -471,8 +480,12 @@ class ServerMarketEngine {
         this.ticksSinceDiskSave = 0;
         this.saveSnapshotToDisk();
       }
-      if (this.ticksSinceRemoteSave >= 15) {
+      const shouldSaveRemote =
+        this.ticksSinceRemoteSave >= 15 ||
+        (Boolean(process.env.VERCEL) && Date.now() - this.lastRemoteSaveAt >= 5000);
+      if (shouldSaveRemote) {
         this.ticksSinceRemoteSave = 0;
+        this.lastRemoteSaveAt = Date.now();
         void this.saveSnapshotToSupabase();
       }
     }

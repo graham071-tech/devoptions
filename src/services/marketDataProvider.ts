@@ -1,10 +1,16 @@
 /**
  * Continuous, Server-Synchronized Market Data Client for DevOptions
- * - Connects to the authoritative backend simulation engine via SSE (/api/market/stream)
- *   and REST snapshots (/api/market/snapshot) so every browser tab & page refresh shares
- *   identical, continuous simulated prices, chart histories, and candle data per instrument.
- * - Preserves an isolated 220ms bot-only micro-stream (subscribeToBotTicks) that never
- *   accelerates digit circles or manual trading timing.
+ * - Connects to the authoritative backend engine via SSE (/api/market/stream)
+ *   and REST snapshots (/api/market/snapshot), or a configured custom WebSocket,
+ *   so every browser tab & device shares continuous quotes, tick histories, and candles.
+ * - Cross-device & mobile resilience:
+ *   1. Unified 1-second heartbeat/watchdog detects stalled SSE or WebSocket connections
+ *      (even when socket readyState still reports OPEN), forces reconnection, and falls back
+ *      to uncached REST snapshot polling + local monotonic continuity when unreachable.
+ *   2. Mobile browser lifecycle listeners (visibilitychange, pageshow/bfcache, focus, online)
+ *      and BroadcastChannel cross-tab sync keep all client instances moving seamlessly.
+ *   3. Exception-isolated, snapshot-iterated observer sets safely support arbitrary numbers
+ *      of concurrent observers without cross-observer interference.
  */
 
 import { Candle, Market, Tick } from '../types/trading';
@@ -36,6 +42,25 @@ export interface MarketSnapshotResponse {
   tickAtTarget?: Tick | null;
 }
 
+export interface MarketHealthSnapshot {
+  isConnected: boolean;
+  dataSource: 'live' | 'demo';
+  latencyMs: number;
+  currentSymbol: string;
+  lastServerTickAt: number;
+  lastSseTickAt: number;
+  lastWsTickAt: number;
+  localFallbackActive: boolean;
+  observers: {
+    ticks: number;
+    botTicks: number;
+    candles: number;
+    history: number;
+    connection: number;
+    total: number;
+  };
+}
+
 interface SymbolCache {
   ticks: Tick[];
   candles: Candle[];
@@ -43,8 +68,17 @@ interface SymbolCache {
 }
 
 const MAX_CLIENT_TICKS = 240;
+const MAX_CLIENT_CANDLES = 100;
+const CANDLE_MS = 60000;
+const WATCHDOG_INTERVAL_MS = 1000;
+const SSE_STALE_THRESHOLD_MS = 2500;
+const SSE_RECONNECT_COOLDOWN_MS = 12000;
+const WS_HEARTBEAT_INTERVAL_MS = 10000;
+const WS_STALE_THRESHOLD_MS = 6000;
+const WS_MAX_RECONNECT_ATTEMPTS = 3;
+const BROADCAST_CHANNEL_NAME = 'devoptions_market_feed_v1';
 
-class MarketDataProviderService {
+export class MarketDataProviderService {
   private currentMarket: Market;
   private currentSymbol: string;
   private config: MarketProviderConfig = {
@@ -53,13 +87,28 @@ class MarketDataProviderService {
   };
 
   private ws: WebSocket | null = null;
+  private wsHeartbeatInterval: ReturnType<typeof setInterval> | null = null;
+  private wsReconnectTimeout: ReturnType<typeof setTimeout> | null = null;
+  private wsReconnectAttempts = 0;
+  private lastWsTickAt = 0;
+
   private eventSource: EventSource | null = null;
-  private fallbackPollInterval: ReturnType<typeof setInterval> | null = null;
+  private watchdogInterval: ReturnType<typeof setInterval> | null = null;
   private fallbackSimInterval: ReturnType<typeof setInterval> | null = null;
+  private broadcastChannel: BroadcastChannel | null = null;
+
   private isConnected: boolean = true;
   private latencyMs: number = 14;
   private dataSource: 'live' | 'demo' = 'demo';
   private started = false;
+
+  private pollInFlight = false;
+  private lastServerTickAt = 0;
+  private lastSseTickAt = 0;
+  private lastStreamAttemptAt = 0;
+  private stalePollCount = 0;
+  private localFallbackActive = false;
+  private localTicksSinceProbe = 0;
 
   private tickListeners: Set<TickCallback> = new Set();
   private botTickListeners: Set<TickCallback> = new Set();
@@ -68,18 +117,28 @@ class MarketDataProviderService {
   private connectionListeners: Set<ConnectionStateCallback> = new Set();
 
   private symbolCache: Map<string, SymbolCache> = new Map();
+  private lastEmittedEpochBySymbol: Map<string, number> = new Map();
+  private lastServerEpochBySymbol: Map<string, number> = new Map();
   private lastQuote: number = 6124.5;
+  private lifecycleCleanup: (() => void) | null = null;
 
-  constructor() {
+  constructor(options: { autoStart?: boolean } = {}) {
+    const autoStart = options.autoStart !== false;
     const savedSymbol = typeof window !== 'undefined' ? storage.getSelectedMarketSymbol() : 'R_100';
     const initialMarket =
       SYNTHETIC_MARKETS.find((m) => m.symbol === savedSymbol) || SYNTHETIC_MARKETS[0];
     this.currentMarket = initialMarket;
     this.currentSymbol = initialMarket.symbol;
 
+    if (!autoStart) {
+      return;
+    }
+
     if (typeof window !== 'undefined') {
+      this.bindBrowserLifecycle();
+      this.initBroadcastChannel();
       this.connectServerStream();
-      void this.syncMarketSnapshot(this.currentSymbol);
+      void this.syncMarketSnapshot(this.currentSymbol, true);
     } else {
       // Non-browser environment (e.g. direct Node unit tests)
       this.seedOfflineHistory(this.currentMarket);
@@ -91,15 +150,45 @@ class MarketDataProviderService {
     return { ...this.config };
   }
 
+  public getHealthSnapshot(): MarketHealthSnapshot {
+    const ticks = this.tickListeners.size;
+    const botTicks = this.botTickListeners.size;
+    const candles = this.candleListeners.size;
+    const history = this.historyListeners.size;
+    const connection = this.connectionListeners.size;
+    return {
+      isConnected: this.isConnected,
+      dataSource: this.dataSource,
+      latencyMs: this.latencyMs,
+      currentSymbol: this.currentSymbol,
+      lastServerTickAt: this.lastServerTickAt,
+      lastSseTickAt: this.lastSseTickAt,
+      lastWsTickAt: this.lastWsTickAt,
+      localFallbackActive: this.localFallbackActive,
+      observers: {
+        ticks,
+        botTicks,
+        candles,
+        history,
+        connection,
+        total: ticks + botTicks + candles + history + connection,
+      },
+    };
+  }
+
   public configureProvider(newConfig: Partial<MarketProviderConfig>) {
     this.config = { ...this.config, ...newConfig };
     if (this.config.providerType === 'custom_ws' && this.config.customWsUrl) {
+      this.wsReconnectAttempts = 0;
       this.connectCustomWs(this.config.customWsUrl);
     } else {
       this.disconnectWs();
       this.dataSource = 'demo';
       if (typeof window !== 'undefined') {
-        this.connectServerStream();
+        this.bindBrowserLifecycle();
+        this.initBroadcastChannel();
+        this.connectServerStream(true);
+        void this.syncMarketSnapshot(this.currentSymbol, true);
       } else {
         this.startOfflineFallback();
       }
@@ -111,9 +200,11 @@ class MarketDataProviderService {
     const symbolChanged = this.currentSymbol !== market.symbol;
     this.currentMarket = market;
     this.currentSymbol = market.symbol;
+    this.stalePollCount = 0;
 
     if (typeof window !== 'undefined') {
       storage.saveSelectedMarketSymbol(market.symbol);
+      this.ensureBrowserFeedActive();
     }
 
     const cached = this.symbolCache.get(market.symbol);
@@ -123,9 +214,13 @@ class MarketDataProviderService {
 
     if (symbolChanged || !cached || cached.ticks.length === 0) {
       if (this.dataSource === 'live' && this.ws && this.ws.readyState === WebSocket.OPEN) {
-        this.ws.send(JSON.stringify({ subscribe_ticks: this.currentSymbol }));
+        try {
+          this.ws.send(JSON.stringify({ subscribe_ticks: this.currentSymbol }));
+        } catch {
+          this.handleStaleWsSocket();
+        }
       } else if (typeof window !== 'undefined') {
-        void this.syncMarketSnapshot(market.symbol);
+        void this.syncMarketSnapshot(market.symbol, true);
       } else {
         this.seedOfflineHistory(market);
       }
@@ -161,27 +256,74 @@ class MarketDataProviderService {
     return this.isConnected && Number.isFinite(this.getCurrentQuote()) && this.getCurrentQuote() > 0;
   }
 
-  public subscribeToTicks(cb: TickCallback): () => void {
-    this.tickListeners.add(cb);
-    if (typeof window !== 'undefined' && !this.started) {
+  /**
+   * Snapshot-iterated, exception-isolated observer dispatch so multiple concurrent
+   * observers can subscribe/unsubscribe freely without ever disrupting sibling listeners.
+   */
+  private notifyObservers<T extends (...args: any[]) => void>(
+    listeners: Set<T>,
+    invoke: (cb: T) => void
+  ) {
+    if (listeners.size === 0) return;
+    for (const cb of Array.from(listeners)) {
+      if (!listeners.has(cb)) continue;
+      try {
+        invoke(cb);
+      } catch {
+        // Isolate observer callback failures so remaining observers still receive market data
+      }
+    }
+  }
+
+  private ensureBrowserFeedActive() {
+    if (typeof window === 'undefined') return;
+    if (this.config.providerType === 'custom_ws' && this.config.customWsUrl) {
+      if (!this.ws && !this.wsReconnectTimeout) {
+        this.bindBrowserLifecycle();
+        this.connectCustomWs(this.config.customWsUrl);
+      }
+      return;
+    }
+    if (!this.started || (!this.watchdogInterval && !this.fallbackSimInterval)) {
+      this.bindBrowserLifecycle();
+      this.initBroadcastChannel();
       this.connectServerStream();
     }
+  }
+
+  public subscribeToTicks(cb: TickCallback): () => void {
+    this.tickListeners.add(cb);
+    this.ensureBrowserFeedActive();
     return () => this.tickListeners.delete(cb);
   }
 
   public subscribeToHistory(cb: HistoryCallback): () => void {
     this.historyListeners.add(cb);
+    this.ensureBrowserFeedActive();
+
+    const cached = this.symbolCache.get(this.currentSymbol);
+    if (cached && cached.ticks.length > 0) {
+      const symbolSnapshot = this.currentSymbol;
+      const ticksSnapshot = [...cached.ticks];
+      queueMicrotask(() => {
+        if (!this.historyListeners.has(cb)) return;
+        try {
+          cb(symbolSnapshot, ticksSnapshot);
+        } catch {
+          // ignore
+        }
+      });
+    }
+
     return () => this.historyListeners.delete(cb);
   }
 
   /**
-   * Realistic 1-second bot stream aligned with the continuous server market ticks.
+   * Realistic 1-second bot stream aligned with the continuous market ticks.
    */
   public subscribeToBotTicks(cb: TickCallback): () => void {
     this.botTickListeners.add(cb);
-    if (typeof window !== 'undefined' && !this.started) {
-      this.connectServerStream();
-    }
+    this.ensureBrowserFeedActive();
     return () => {
       this.botTickListeners.delete(cb);
     };
@@ -189,21 +331,47 @@ class MarketDataProviderService {
 
   public subscribeToCandles(cb: CandlesCallback): () => void {
     this.candleListeners.add(cb);
+    this.ensureBrowserFeedActive();
+
+    const cached = this.symbolCache.get(this.currentSymbol);
+    if (cached && cached.candles.length > 0) {
+      const candlesSnapshot = [...cached.candles];
+      queueMicrotask(() => {
+        if (!this.candleListeners.has(cb)) return;
+        try {
+          cb(candlesSnapshot);
+        } catch {
+          // ignore
+        }
+      });
+    }
+
     return () => this.candleListeners.delete(cb);
   }
 
   public subscribeToConnection(cb: ConnectionStateCallback): () => void {
     this.connectionListeners.add(cb);
-    cb(this.isConnected, this.dataSource, this.latencyMs);
+    this.ensureBrowserFeedActive();
+    try {
+      cb(this.isConnected, this.dataSource, this.latencyMs);
+    } catch {
+      // ignore
+    }
     return () => this.connectionListeners.delete(cb);
   }
 
   public reconnect() {
+    this.stalePollCount = 0;
+    this.localFallbackActive = false;
+    this.wsReconnectAttempts = 0;
     if (this.config.providerType === 'custom_ws' && this.config.customWsUrl) {
+      this.bindBrowserLifecycle();
       this.connectCustomWs(this.config.customWsUrl);
     } else if (typeof window !== 'undefined') {
+      this.bindBrowserLifecycle();
+      this.initBroadcastChannel();
       this.connectServerStream(true);
-      void this.syncMarketSnapshot(this.currentSymbol);
+      void this.syncMarketSnapshot(this.currentSymbol, true);
     } else {
       this.startOfflineFallback();
     }
@@ -212,7 +380,13 @@ class MarketDataProviderService {
   public disconnect() {
     this.disconnectWs();
     this.disconnectServerStream();
+    this.stopWatchdog();
     this.stopOfflineFallback();
+    this.closeBroadcastChannel();
+    if (this.lifecycleCleanup) {
+      this.lifecycleCleanup();
+      this.lifecycleCleanup = null;
+    }
     this.isConnected = false;
     this.notifyConnectionState();
   }
@@ -231,7 +405,10 @@ class MarketDataProviderService {
   ): Promise<MarketSnapshotResponse | null> {
     if (typeof fetch === 'undefined') return null;
     try {
-      const qs = new URLSearchParams({ symbol });
+      const qs = new URLSearchParams({
+        symbol,
+        _t: String(Date.now()),
+      });
       if (atEpoch && Number.isFinite(atEpoch)) {
         qs.set('atEpoch', String(Math.floor(atEpoch)));
       }
@@ -239,29 +416,57 @@ class MarketDataProviderService {
       const res = await fetch(`/api/market/snapshot?${qs.toString()}`, {
         credentials: 'include',
         cache: 'no-store',
+        headers: {
+          'Cache-Control': 'no-cache',
+          Pragma: 'no-cache',
+        },
       });
       if (!res.ok) return null;
       const data = (await res.json()) as MarketSnapshotResponse;
-      this.latencyMs = Math.max(4, Date.now() - startedAt);
-      if (data && Array.isArray(data.ticks) && data.ticks.length > 0) {
-        this.mergeSymbolSnapshot(data.symbol, data.ticks, data.candles || []);
+      if (!data || typeof data !== 'object' || !Array.isArray(data.ticks) || data.ticks.length === 0) {
+        return null;
       }
+      this.latencyMs = Math.max(4, Date.now() - startedAt);
+      this.mergeSymbolSnapshot(data.symbol, data.ticks, data.candles || []);
       return data;
     } catch {
       return null;
     }
   }
 
-  public async syncMarketSnapshot(symbol: string): Promise<void> {
+  public async syncMarketSnapshot(symbol: string, emitLatest = false): Promise<void> {
     const snap = await this.fetchMarketSnapshot(symbol);
-    if (!snap) return;
+    if (!snap || snap.ticks.length === 0) return;
+
+    const latest = snap.ticks[snap.ticks.length - 1];
+    const prevServerEpoch = this.lastServerEpochBySymbol.get(snap.symbol) ?? 0;
+    if (latest.epoch > prevServerEpoch) {
+      this.lastServerEpochBySymbol.set(snap.symbol, latest.epoch);
+      this.lastServerTickAt = Date.now();
+      this.stalePollCount = 0;
+      this.localFallbackActive = false;
+    }
 
     if (snap.symbol === this.currentSymbol) {
       this.lastQuote = snap.currentQuote;
       this.isConnected = true;
       this.notifyConnectionState();
     }
-    this.historyListeners.forEach((cb) => cb(snap.symbol, snap.ticks));
+
+    const ticksCopy = [...snap.ticks];
+    this.notifyObservers(this.historyListeners, (cb) => cb(snap.symbol, ticksCopy));
+
+    if (snap.symbol === this.currentSymbol && Array.isArray(snap.candles) && snap.candles.length > 0) {
+      const candlesCopy = [...snap.candles];
+      this.notifyObservers(this.candleListeners, (cb) => cb(candlesCopy));
+    }
+
+    if (emitLatest && snap.symbol === this.currentSymbol) {
+      const prevEmitted = this.lastEmittedEpochBySymbol.get(snap.symbol) ?? 0;
+      if (latest.epoch > prevEmitted) {
+        this.emitTick(latest, 'server');
+      }
+    }
   }
 
   private mergeSymbolSnapshot(symbol: string, ticks: Tick[], candles: Candle[]) {
@@ -281,48 +486,200 @@ class MarketDataProviderService {
       .sort((a, b) => a.epoch - b.epoch)
       .slice(-MAX_CLIENT_TICKS);
 
+    let nextCandles = candles.length > 0 ? [...candles] : existing?.candles ? [...existing.candles] : [];
     const lastTick = sorted[sorted.length - 1];
+
+    // Keep live 1-minute candle updated on tick updates when snapshot did not replace candles
+    if (candles.length === 0 && lastTick) {
+      const bucket = Math.floor(lastTick.epoch / CANDLE_MS) * CANDLE_MS;
+      const tail = nextCandles[nextCandles.length - 1];
+      if (tail && tail.epoch === bucket) {
+        nextCandles[nextCandles.length - 1] = {
+          ...tail,
+          close: lastTick.quote,
+          high: Math.max(tail.high, lastTick.quote),
+          low: Math.min(tail.low, lastTick.quote),
+        };
+      } else {
+        nextCandles.push({
+          epoch: bucket,
+          open: lastTick.quote,
+          high: lastTick.quote,
+          low: lastTick.quote,
+          close: lastTick.quote,
+        });
+        if (nextCandles.length > MAX_CLIENT_CANDLES) {
+          nextCandles = nextCandles.slice(-MAX_CLIENT_CANDLES);
+        }
+      }
+    }
+
     this.symbolCache.set(symbol, {
       ticks: sorted,
-      candles: candles.length > 0 ? candles : existing?.candles || [],
+      candles: nextCandles,
       lastQuote: lastTick ? lastTick.quote : existing?.lastQuote || this.lastQuote,
     });
   }
 
+  private initBroadcastChannel() {
+    if (this.broadcastChannel || typeof BroadcastChannel === 'undefined') return;
+    try {
+      const bc = new BroadcastChannel(BROADCAST_CHANNEL_NAME);
+      bc.onmessage = (event: MessageEvent) => {
+        try {
+          const msg = event?.data;
+          if (!msg || msg.type !== 'server_frame' || !msg.payload) return;
+          this.lastServerTickAt = Date.now();
+          this.stalePollCount = 0;
+          this.localFallbackActive = false;
+          this.handleServerFrame(msg.payload, true, false);
+        } catch {
+          // ignore malformed broadcast messages
+        }
+      };
+      this.broadcastChannel = bc;
+    } catch {
+      this.broadcastChannel = null;
+    }
+  }
+
+  private closeBroadcastChannel() {
+    if (this.broadcastChannel) {
+      try {
+        this.broadcastChannel.close();
+      } catch {
+        // ignore
+      }
+      this.broadcastChannel = null;
+    }
+  }
+
+  private bindBrowserLifecycle() {
+    if (this.lifecycleCleanup || typeof window === 'undefined') return;
+
+    const handleResume = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        return;
+      }
+      this.stalePollCount = 0;
+
+      const now = Date.now();
+      if (this.config.providerType === 'custom_ws' && this.config.customWsUrl) {
+        const wsStale =
+          !this.ws ||
+          this.ws.readyState !== WebSocket.OPEN ||
+          (this.lastWsTickAt > 0 && now - this.lastWsTickAt > WS_STALE_THRESHOLD_MS);
+        if (wsStale) {
+          this.handleStaleWsSocket();
+        }
+        return;
+      }
+
+      void this.syncMarketSnapshot(this.currentSymbol, true);
+
+      const esStale =
+        typeof EventSource !== 'undefined' &&
+        (!this.eventSource ||
+          this.eventSource.readyState !== EventSource.OPEN ||
+          this.lastSseTickAt === 0 ||
+          now - this.lastSseTickAt > SSE_STALE_THRESHOLD_MS);
+
+      if (this.config.providerType === 'demo' && esStale) {
+        this.connectServerStream(true);
+      }
+    };
+
+    const handlePageShow = (event: Event) => {
+      const pageEvent = event as PageTransitionEvent;
+      if (pageEvent?.persisted || (typeof document !== 'undefined' && document.visibilityState !== 'hidden')) {
+        handleResume();
+      }
+    };
+
+    const handleOnline = () => {
+      this.stalePollCount = 0;
+      this.localFallbackActive = false;
+      this.wsReconnectAttempts = 0;
+      if (this.config.providerType === 'custom_ws' && this.config.customWsUrl) {
+        this.connectCustomWs(this.config.customWsUrl);
+        return;
+      }
+      void this.syncMarketSnapshot(this.currentSymbol, true);
+      if (this.config.providerType === 'demo') {
+        this.connectServerStream(true);
+      }
+    };
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleResume);
+    }
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('focus', handleResume);
+    window.addEventListener('pageshow', handlePageShow);
+
+    this.lifecycleCleanup = () => {
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleResume);
+      }
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('focus', handleResume);
+      window.removeEventListener('pageshow', handlePageShow);
+    };
+  }
+
   private connectServerStream(forceReset = false) {
-    if (typeof window === 'undefined' || typeof EventSource === 'undefined') return;
-    if (this.eventSource && !forceReset) return;
+    if (typeof window === 'undefined') return;
+    if (this.eventSource && !forceReset) {
+      this.ensureWatchdog();
+      return;
+    }
 
     this.disconnectServerStream();
     this.stopOfflineFallback();
     this.started = true;
+    this.lastStreamAttemptAt = Date.now();
+    this.ensureWatchdog();
+
+    if (typeof EventSource === 'undefined') {
+      return;
+    }
 
     try {
-      const es = new EventSource('/api/market/stream');
+      const es = new EventSource(`/api/market/stream?_t=${Date.now()}`);
       this.eventSource = es;
 
       es.addEventListener('init', (event: MessageEvent) => {
         try {
           const payload = JSON.parse(event.data);
-          this.handleServerFrame(payload, false);
+          const now = Date.now();
+          this.lastSseTickAt = now;
+          this.lastServerTickAt = now;
+          this.stalePollCount = 0;
+          this.localFallbackActive = false;
+          this.handleServerFrame(payload, false, true);
           this.isConnected = true;
           this.dataSource = 'demo';
           this.notifyConnectionState();
         } catch {
-          // ignore
+          // ignore malformed init frame
         }
       });
 
       es.addEventListener('tick', (event: MessageEvent) => {
         try {
           const payload = JSON.parse(event.data);
-          this.handleServerFrame(payload, true);
+          const now = Date.now();
+          this.lastSseTickAt = now;
+          this.lastServerTickAt = now;
+          this.stalePollCount = 0;
+          this.localFallbackActive = false;
+          this.handleServerFrame(payload, true, true);
           if (!this.isConnected) {
             this.isConnected = true;
             this.notifyConnectionState();
           }
         } catch {
-          // ignore
+          // ignore malformed tick frame
         }
       });
 
@@ -330,15 +687,15 @@ class MarketDataProviderService {
         this.isConnected = true;
         this.stopOfflineFallback();
         this.notifyConnectionState();
-        void this.syncMarketSnapshot(this.currentSymbol);
+        void this.syncMarketSnapshot(this.currentSymbol, true);
       };
 
       es.onerror = () => {
-        // Fallback poll keeps continuous sync if SSE temporarily drops (e.g. serverless proxy timeout)
-        this.startServerPollFallback();
+        // Trigger immediate snapshot check instead of waiting blindly for SSE reconnect
+        void this.pollSnapshotOnce();
       };
     } catch {
-      this.startServerPollFallback();
+      void this.pollSnapshotOnce();
     }
   }
 
@@ -354,29 +711,182 @@ class MarketDataProviderService {
     this.started = false;
   }
 
-  private startServerPollFallback() {
-    if (this.fallbackPollInterval || typeof window === 'undefined') return;
-    this.fallbackPollInterval = setInterval(async () => {
-      if (this.eventSource && this.eventSource.readyState === EventSource.OPEN) {
-        if (this.fallbackPollInterval) {
-          clearInterval(this.fallbackPollInterval);
-          this.fallbackPollInterval = null;
+  private ensureWatchdog() {
+    if (this.watchdogInterval || typeof window === 'undefined') return;
+    this.watchdogInterval = setInterval(() => {
+      void this.runWatchdogCycle();
+    }, WATCHDOG_INTERVAL_MS);
+  }
+
+  private stopWatchdog() {
+    if (this.watchdogInterval) {
+      clearInterval(this.watchdogInterval);
+      this.watchdogInterval = null;
+    }
+  }
+
+  public async runWatchdogCycle() {
+    if (!this.started) return;
+
+    const now = Date.now();
+
+    // Custom WebSocket heartbeat & staleness detection
+    if (this.config.providerType === 'custom_ws') {
+      const wsOpen = Boolean(this.ws && this.ws.readyState === WebSocket.OPEN);
+      if (!wsOpen) {
+        if (!this.wsReconnectTimeout) {
+          this.handleStaleWsSocket();
         }
         return;
       }
+      if (this.lastWsTickAt > 0 && now - this.lastWsTickAt >= WS_STALE_THRESHOLD_MS) {
+        this.handleStaleWsSocket();
+        return;
+      }
+      return;
+    }
+
+    const esOpen =
+      typeof EventSource !== 'undefined' &&
+      Boolean(this.eventSource) &&
+      this.eventSource?.readyState === EventSource.OPEN;
+
+    // SSE is actively delivering ticks every second -> no extra HTTP polling needed
+    if (esOpen && this.lastSseTickAt > 0 && now - this.lastSseTickAt < SSE_STALE_THRESHOLD_MS) {
+      this.stalePollCount = 0;
+      this.localFallbackActive = false;
+      return;
+    }
+
+    // If mobile/browser explicitly reports offline, skip wasted network calls and keep local continuity smooth
+    const browserOffline =
+      typeof navigator !== 'undefined' &&
+      'onLine' in navigator &&
+      navigator.onLine === false;
+
+    if (browserOffline) {
+      this.localFallbackActive = true;
+      this.generateMonotonicTick();
+      return;
+    }
+
+    // If local continuity fallback is engaged because backend/proxy was unavailable or stalled,
+    // keep prices moving every 1s locally while probing the backend every 5s for recovery.
+    if (this.localFallbackActive) {
+      this.generateMonotonicTick();
+      this.localTicksSinceProbe += 1;
+      if (this.localTicksSinceProbe >= 5) {
+        this.localTicksSinceProbe = 0;
+        void this.pollSnapshotOnce(true);
+      }
+    } else {
+      await this.pollSnapshotOnce(false);
+    }
+
+    // Periodically retry establishing SSE if it dropped or stalled silently behind a proxy
+    if (
+      typeof EventSource !== 'undefined' &&
+      now - this.lastStreamAttemptAt >= SSE_RECONNECT_COOLDOWN_MS &&
+      (!this.eventSource ||
+        this.eventSource.readyState === EventSource.CLOSED ||
+        this.lastSseTickAt === 0 ||
+        now - this.lastSseTickAt >= SSE_RECONNECT_COOLDOWN_MS)
+    ) {
+      this.connectServerStream(true);
+    }
+  }
+
+  private async pollSnapshotOnce(probeOnly = false) {
+    if (this.pollInFlight || !this.started || this.config.providerType !== 'demo') return;
+    this.pollInFlight = true;
+    try {
       const snap = await this.fetchMarketSnapshot(this.currentSymbol);
       if (snap && snap.ticks.length > 0) {
         const latest = snap.ticks[snap.ticks.length - 1];
-        this.lastQuote = latest.quote;
-        this.tickListeners.forEach((cb) => cb(latest));
-        this.botTickListeners.forEach((cb) => cb(latest));
+        const prevServerEpoch = this.lastServerEpochBySymbol.get(snap.symbol) ?? 0;
+        const prevEmittedEpoch = this.lastEmittedEpochBySymbol.get(snap.symbol) ?? 0;
+        const serverAdvanced = latest.epoch > prevServerEpoch || prevServerEpoch === 0;
+
+        if (serverAdvanced) {
+          this.lastServerEpochBySymbol.set(snap.symbol, latest.epoch);
+          this.lastServerTickAt = Date.now();
+          this.stalePollCount = 0;
+
+          const wasRecoveringFromFallback = this.localFallbackActive;
+          const hadMultiTickGap = prevEmittedEpoch > 0 && latest.epoch - prevEmittedEpoch > 2500;
+          this.localFallbackActive = false;
+          this.localTicksSinceProbe = 0;
+
+          if (wasRecoveringFromFallback || hadMultiTickGap || prevEmittedEpoch === 0) {
+            const ticksCopy = [...snap.ticks];
+            this.notifyObservers(this.historyListeners, (cb) => cb(snap.symbol, ticksCopy));
+          }
+          if (snap.symbol === this.currentSymbol && snap.candles?.length > 0) {
+            const candlesCopy = [...snap.candles];
+            this.notifyObservers(this.candleListeners, (cb) => cb(candlesCopy));
+          }
+
+          if (latest.epoch > prevEmittedEpoch) {
+            this.emitTick(latest, 'server');
+          } else if (wasRecoveringFromFallback) {
+            this.lastEmittedEpochBySymbol.set(snap.symbol, latest.epoch);
+            this.lastQuote = latest.quote;
+            if (snap.symbol === this.currentSymbol) {
+              this.notifyObservers(this.tickListeners, (cb) => cb(latest));
+              this.notifyObservers(this.botTickListeners, (cb) => cb(latest));
+            }
+          }
+
+          if (!this.isConnected) {
+            this.isConnected = true;
+            this.notifyConnectionState();
+          }
+          return;
+        }
       }
-    }, 1000);
+
+      if (!probeOnly) {
+        this.stalePollCount += 1;
+        if (this.stalePollCount >= 2) {
+          this.localFallbackActive = true;
+          this.localTicksSinceProbe = 0;
+          this.generateMonotonicTick();
+        }
+      }
+    } finally {
+      this.pollInFlight = false;
+    }
+  }
+
+  private emitTick(tick: Tick, source: 'server' | 'custom_ws' | 'local' = 'local') {
+    if (!tick || !Number.isFinite(tick.quote)) return;
+    const prevEmitted = this.lastEmittedEpochBySymbol.get(tick.symbol) ?? 0;
+    if (tick.epoch <= prevEmitted) return;
+
+    this.lastEmittedEpochBySymbol.set(tick.symbol, tick.epoch);
+    this.mergeSymbolSnapshot(tick.symbol, [tick], []);
+
+    if (tick.symbol === this.currentSymbol) {
+      this.lastQuote = tick.quote;
+      this.isConnected = true;
+      this.notifyObservers(this.tickListeners, (cb) => cb(tick));
+      this.notifyObservers(this.botTickListeners, (cb) => cb(tick));
+
+      const cached = this.symbolCache.get(tick.symbol);
+      if (cached && cached.candles.length > 0 && source !== 'server') {
+        const candlesCopy = [...cached.candles];
+        this.notifyObservers(this.candleListeners, (cb) => cb(candlesCopy));
+      } else if (cached && cached.candles.length > 0) {
+        const candlesCopy = [...cached.candles];
+        this.notifyObservers(this.candleListeners, (cb) => cb(candlesCopy));
+      }
+    }
   }
 
   private handleServerFrame(
     payload: { serverTime?: number; ticks?: Record<string, Tick> },
-    emitToListeners: boolean
+    emitToListeners: boolean,
+    broadcast = false
   ) {
     if (!payload?.ticks) return;
     if (payload.serverTime) {
@@ -386,33 +896,39 @@ class MarketDataProviderService {
       }
     }
 
+    if (broadcast && this.broadcastChannel && emitToListeners) {
+      try {
+        this.broadcastChannel.postMessage({ type: 'server_frame', payload });
+      } catch {
+        // ignore channel closed / unsupported
+      }
+    }
+
     Object.entries(payload.ticks).forEach(([symbol, tick]) => {
       if (!tick || !Number.isFinite(tick.quote)) return;
-      const cache = this.symbolCache.get(symbol);
-      if (!cache) {
-        this.symbolCache.set(symbol, {
-          ticks: [tick],
-          candles: [],
-          lastQuote: tick.quote,
-        });
-      } else {
-        const lastCached = cache.ticks[cache.ticks.length - 1];
-        if (!lastCached || tick.epoch > lastCached.epoch) {
-          cache.ticks.push(tick);
-          if (cache.ticks.length > MAX_CLIENT_TICKS) {
-            cache.ticks.shift();
-          }
-          cache.lastQuote = tick.quote;
-        } else {
-          return;
-        }
+      const prevServerEpoch = this.lastServerEpochBySymbol.get(symbol) ?? 0;
+      if (tick.epoch > prevServerEpoch) {
+        this.lastServerEpochBySymbol.set(symbol, tick.epoch);
       }
+
+      const prevEmitted = this.lastEmittedEpochBySymbol.get(symbol) ?? 0;
+      if (tick.epoch <= prevEmitted) {
+        return;
+      }
+
+      this.mergeSymbolSnapshot(symbol, [tick], []);
 
       if (symbol === this.currentSymbol) {
         this.lastQuote = tick.quote;
         if (emitToListeners) {
-          this.tickListeners.forEach((cb) => cb(tick));
-          this.botTickListeners.forEach((cb) => cb(tick));
+          this.lastEmittedEpochBySymbol.set(symbol, tick.epoch);
+          this.notifyObservers(this.tickListeners, (cb) => cb(tick));
+          this.notifyObservers(this.botTickListeners, (cb) => cb(tick));
+          const cached = this.symbolCache.get(symbol);
+          if (cached && cached.candles.length > 0) {
+            const candlesCopy = [...cached.candles];
+            this.notifyObservers(this.candleListeners, (cb) => cb(candlesCopy));
+          }
         }
       }
     });
@@ -421,16 +937,35 @@ class MarketDataProviderService {
   private connectCustomWs(url: string) {
     this.disconnectWs();
     this.disconnectServerStream();
+    this.stopOfflineFallback();
+    this.started = true;
+    this.ensureWatchdog();
+
     try {
-      this.ws = new WebSocket(url);
-      this.ws.onopen = () => {
+      const socket = new WebSocket(url);
+      this.ws = socket;
+      this.lastWsTickAt = Date.now();
+
+      socket.onopen = () => {
+        if (this.ws !== socket) return;
         this.isConnected = true;
         this.dataSource = 'live';
         this.latencyMs = 22;
+        this.wsReconnectAttempts = 0;
+        this.lastWsTickAt = Date.now();
         this.stopOfflineFallback();
+        this.startWsHeartbeat(socket);
+        try {
+          socket.send(JSON.stringify({ subscribe_ticks: this.currentSymbol }));
+        } catch {
+          // ignore initial subscribe error
+        }
         this.notifyConnectionState();
       };
-      this.ws.onmessage = (event) => {
+
+      socket.onmessage = (event) => {
+        if (this.ws !== socket) return;
+        this.lastWsTickAt = Date.now();
         try {
           const data = JSON.parse(event.data);
           if (data.tick) {
@@ -440,21 +975,94 @@ class MarketDataProviderService {
           // ignore
         }
       };
-      this.ws.onerror = () => this.fallbackToServerStream();
-      this.ws.onclose = () => this.fallbackToServerStream();
+
+      socket.onerror = () => {
+        if (this.ws !== socket) return;
+        this.handleStaleWsSocket();
+      };
+
+      socket.onclose = () => {
+        if (this.ws !== socket) return;
+        this.handleStaleWsSocket();
+      };
     } catch {
-      this.fallbackToServerStream();
+      this.handleStaleWsSocket();
     }
   }
 
-  private disconnectWs() {
-    if (this.ws) {
+  private startWsHeartbeat(socket: WebSocket) {
+    this.stopWsHeartbeat();
+    this.wsHeartbeatInterval = setInterval(() => {
+      if (this.ws !== socket || socket.readyState !== WebSocket.OPEN) {
+        this.stopWsHeartbeat();
+        return;
+      }
+      if (this.lastWsTickAt > 0 && Date.now() - this.lastWsTickAt >= WS_STALE_THRESHOLD_MS) {
+        this.handleStaleWsSocket();
+        return;
+      }
       try {
-        this.ws.close();
+        socket.send(JSON.stringify({ ping: 1 }));
+      } catch {
+        this.handleStaleWsSocket();
+      }
+    }, WS_HEARTBEAT_INTERVAL_MS);
+  }
+
+  private stopWsHeartbeat() {
+    if (this.wsHeartbeatInterval) {
+      clearInterval(this.wsHeartbeatInterval);
+      this.wsHeartbeatInterval = null;
+    }
+  }
+
+  private handleStaleWsSocket() {
+    this.stopWsHeartbeat();
+    if (this.ws) {
+      const dead = this.ws;
+      this.ws = null;
+      try {
+        dead.close();
       } catch {
         // ignore
       }
+    }
+
+    if (this.config.providerType !== 'custom_ws' || !this.config.customWsUrl) {
+      this.fallbackToServerStream();
+      return;
+    }
+
+    this.wsReconnectAttempts += 1;
+    if (this.wsReconnectAttempts > WS_MAX_RECONNECT_ATTEMPTS) {
+      this.fallbackToServerStream();
+      return;
+    }
+
+    if (this.wsReconnectTimeout) return;
+    const delayMs = Math.min(10000, (this.config.reconnectIntervalMs || 3000) * this.wsReconnectAttempts);
+    this.wsReconnectTimeout = setTimeout(() => {
+      this.wsReconnectTimeout = null;
+      if (this.config.providerType === 'custom_ws' && this.config.customWsUrl && this.started) {
+        this.connectCustomWs(this.config.customWsUrl);
+      }
+    }, delayMs);
+  }
+
+  private disconnectWs() {
+    this.stopWsHeartbeat();
+    if (this.wsReconnectTimeout) {
+      clearTimeout(this.wsReconnectTimeout);
+      this.wsReconnectTimeout = null;
+    }
+    if (this.ws) {
+      const socket = this.ws;
       this.ws = null;
+      try {
+        socket.close();
+      } catch {
+        // ignore
+      }
     }
   }
 
@@ -463,7 +1071,10 @@ class MarketDataProviderService {
     this.dataSource = 'demo';
     this.isConnected = true;
     if (typeof window !== 'undefined') {
-      this.connectServerStream();
+      this.bindBrowserLifecycle();
+      this.initBroadcastChannel();
+      this.connectServerStream(true);
+      void this.syncMarketSnapshot(this.currentSymbol, true);
     } else {
       this.startOfflineFallback();
     }
@@ -484,18 +1095,15 @@ class MarketDataProviderService {
       lastDigit,
     };
 
-    this.mergeSymbolSnapshot(this.currentSymbol, [tick], []);
-    this.lastQuote = quote;
-    this.tickListeners.forEach((cb) => cb(tick));
-    this.botTickListeners.forEach((cb) => cb(tick));
+    this.emitTick(tick, 'custom_ws');
   }
 
-  // Offline/Node-test fallback ONLY (not used when server SSE is active)
+  // Offline/Node-test fallback ONLY (used in non-browser contexts)
   private startOfflineFallback() {
     this.stopOfflineFallback();
     this.isConnected = true;
     this.fallbackSimInterval = setInterval(() => {
-      this.generateOfflineTick();
+      this.generateMonotonicTick();
     }, 1000);
   }
 
@@ -503,10 +1111,6 @@ class MarketDataProviderService {
     if (this.fallbackSimInterval) {
       clearInterval(this.fallbackSimInterval);
       this.fallbackSimInterval = null;
-    }
-    if (this.fallbackPollInterval) {
-      clearInterval(this.fallbackPollInterval);
-      this.fallbackPollInterval = null;
     }
   }
 
@@ -518,6 +1122,12 @@ class MarketDataProviderService {
     else if (market.symbol.includes('50')) base = 4850;
     else if (market.symbol.includes('25')) base = 2450;
     else if (market.symbol.includes('10')) base = 1250;
+
+    const existing = this.symbolCache.get(market.symbol);
+    if (existing && existing.ticks.length > 0) {
+      this.lastQuote = existing.lastQuote;
+      return;
+    }
 
     const now = Math.floor(Date.now() / 1000) * 1000;
     const stepSize = market.pipSize || 0.01;
@@ -537,27 +1147,37 @@ class MarketDataProviderService {
     }
     this.symbolCache.set(market.symbol, { ticks, candles: [], lastQuote: p });
     this.lastQuote = p;
+    const ticksCopy = [...ticks];
+    this.notifyObservers(this.historyListeners, (cb) => cb(market.symbol, ticksCopy));
   }
 
-  private generateOfflineTick() {
+  private generateMonotonicTick() {
+    const existing = this.symbolCache.get(this.currentSymbol);
+    if (!existing || existing.ticks.length === 0) {
+      this.seedOfflineHistory(this.currentMarket);
+    }
     const prev = this.getCurrentQuote();
     const stepSize = this.currentMarket.pipSize || 0.01;
-    const next = Number(Math.max(stepSize, prev + (Math.random() - 0.498) * stepSize * 15).toFixed(this.currentMarket.decimals));
+    const rawDelta = (Math.random() - 0.495) * stepSize * 18;
+    // Avoid zero-change flat stagnation on coarse decimals during fallback continuity
+    const delta = Math.abs(rawDelta) < stepSize ? (Math.random() < 0.5 ? stepSize : -stepSize) * 2 : rawDelta;
+    const next = Number(Math.max(stepSize, prev + delta).toFixed(this.currentMarket.decimals));
+    const prevEmitted = this.lastEmittedEpochBySymbol.get(this.currentSymbol) ?? 0;
+    const alignedNow = Math.floor(Date.now() / 1000) * 1000;
+    const epoch = Math.max(alignedNow, prevEmitted + 1000);
+
     const tick: Tick = {
-      epoch: Date.now(),
+      epoch,
       quote: next,
       symbol: this.currentSymbol,
       direction: next > prev ? 'up' : next < prev ? 'down' : 'flat',
       lastDigit: extractLastDigit(next, this.currentMarket.decimals),
     };
-    this.mergeSymbolSnapshot(this.currentSymbol, [tick], []);
-    this.lastQuote = next;
-    this.tickListeners.forEach((cb) => cb(tick));
-    this.botTickListeners.forEach((cb) => cb(tick));
+    this.emitTick(tick, 'local');
   }
 
   private notifyConnectionState() {
-    this.connectionListeners.forEach((cb) =>
+    this.notifyObservers(this.connectionListeners, (cb) =>
       cb(this.isConnected, this.dataSource, this.latencyMs)
     );
   }
