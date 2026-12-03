@@ -2174,6 +2174,109 @@ app.post('/api/user/trades', requireAuth, rateLimitMiddleware(60, 60000), async 
   }
 });
 
+// 11B. USER / ADMIN WITHDRAWAL
+app.post('/api/user/withdraw', requireAuth, rateLimitMiddleware(30, 60000), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const isAdmin = req.user!.role === 'admin';
+    const rawAmount = Number(req.body?.amountUSD ?? req.body?.amount);
+    const method: 'mpesa' | 'bank' = req.body?.method === 'bank' ? 'bank' : 'mpesa';
+    const phone = typeof req.body?.phone === 'string' ? req.body.phone.trim() : '';
+    const bankName = typeof req.body?.bankName === 'string' ? req.body.bankName.trim() : '';
+    const accountNumber = typeof req.body?.accountNumber === 'string' ? req.body.accountNumber.trim() : '';
+
+    let amountUSD: number;
+    if (isAdmin) {
+      amountUSD = Number.isFinite(rawAmount) && rawAmount > 0
+        ? Number(Math.min(100000000, rawAmount).toFixed(2))
+        : 25;
+    } else {
+      if (!Number.isFinite(rawAmount) || rawAmount < 5 || rawAmount > 100000000) {
+        return res.status(400).json({ error: 'Minimum withdrawal is $5.00 USD.' });
+      }
+      if (method === 'mpesa' && !phone) {
+        return res.status(400).json({ error: 'Destination M-Pesa phone number is required.' });
+      }
+      if (method === 'bank' && (!bankName || !accountNumber)) {
+        return res.status(400).json({ error: 'Bank name and account number are required.' });
+      }
+      amountUSD = Number(rawAmount.toFixed(2));
+    }
+
+    const result = await withStoreFallback(
+      async () => {
+        const supabase = getSupabaseClient();
+        const { data: userRow, error: findError } = await supabase
+          .from('users')
+          .select('*')
+          .eq('id', req.user!.id)
+          .maybeSingle();
+        if (findError) throw findError;
+        if (!userRow) return { status: 404 as const, error: 'Account not found.' };
+
+        const currentReal = Number(userRow.real_balance ?? 0);
+        if (!isAdmin && currentReal < amountUSD) {
+          return {
+            status: 409 as const,
+            error: `Insufficient balance ($${currentReal.toFixed(2)} available).`,
+          };
+        }
+
+        const nextRealBalance = Number(Math.max(0, currentReal - amountUSD).toFixed(2));
+        const { data: updatedRow, error: updateError } = await supabase
+          .from('users')
+          .update({ real_balance: nextRealBalance })
+          .eq('id', req.user!.id)
+          .select('*')
+          .single();
+        if (updateError) throw updateError;
+        return {
+          status: 200 as const,
+          realBalance: Number(updatedRow.real_balance ?? nextRealBalance),
+          user: safeUserResponse(userFromRow(updatedRow)),
+        };
+      },
+      () => {
+        const userRow = localFallbackStore.findUserById(req.user!.id);
+        if (!userRow) return { status: 404 as const, error: 'Account not found.' };
+
+        const currentReal = Number(userRow.real_balance ?? 0);
+        if (!isAdmin && currentReal < amountUSD) {
+          return {
+            status: 409 as const,
+            error: `Insufficient balance ($${currentReal.toFixed(2)} available).`,
+          };
+        }
+
+        const nextRealBalance = Number(Math.max(0, currentReal - amountUSD).toFixed(2));
+        const updatedRow = localFallbackStore.updateUser(req.user!.id, { real_balance: nextRealBalance })!;
+        return {
+          status: 200 as const,
+          realBalance: Number(updatedRow.real_balance ?? nextRealBalance),
+          user: safeUserResponse(userFromRow(updatedRow)),
+        };
+      }
+    );
+
+    if (result.status !== 200) {
+      return res.status(result.status).json({ error: result.error });
+    }
+
+    const reference = `WD_${crypto.randomInt(1000000, 9999999)}`;
+    return res.json({
+      status: 'confirmed',
+      message: 'Withdraw Confirmed',
+      reference,
+      method,
+      amountUSD,
+      realBalance: result.realBalance,
+      user: result.user,
+    });
+  } catch (error) {
+    console.error('[Withdrawal Error]:', error);
+    return res.status(500).json({ error: 'Could not process withdrawal request.' });
+  }
+});
+
 // ─────────────────────────────────────────────────────────────
 // ADMINISTRATOR API ROUTES
 // ─────────────────────────────────────────────────────────────
@@ -2281,10 +2384,16 @@ app.post('/api/admin/users/:id/role', requireAdmin, async (req: AuthenticatedReq
 });
 app.post('/api/admin/users/:id/balance', requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const { accountType, amount, operation } = req.body || {};
+    const { accountType, amount, operation = 'add' } = req.body || {};
     const value = Number(amount);
-    if (!Number.isFinite(value) || value < 0) return res.status(400).json({ error: 'Please specify a valid positive numerical amount.' });
+    if (!Number.isFinite(value) || value < 0 || value > 100000000) {
+      return res.status(400).json({ error: 'Please specify a valid balance amount between 0 and 100,000,000.' });
+    }
     if (accountType !== 'real' && accountType !== 'demo') return res.status(400).json({ error: 'Account type must be real or demo.' });
+    if (operation !== 'add' && operation !== 'set' && operation !== 'subtract') {
+      return res.status(400).json({ error: 'Operation must be set, add, or subtract.' });
+    }
+    const normalizedValue = Number(value.toFixed(2));
     const column = accountType === 'real' ? 'real_balance' : 'demo_balance';
     const result = await withStoreFallback(
       async () => {
@@ -2295,7 +2404,12 @@ app.post('/api/admin/users/:id/balance', requireAdmin, async (req: Authenticated
         if (findError) throw findError;
         if (!target) return { status: 404 as const, error: 'Target user not found.' };
         const current = Number(target[column] || 0);
-        const updatedValue = operation === 'set' ? value : Math.max(0, current + value);
+        const updatedValue =
+          operation === 'set'
+            ? normalizedValue
+            : operation === 'subtract'
+            ? Number(Math.max(0, current - normalizedValue).toFixed(2))
+            : Number(Math.max(0, current + normalizedValue).toFixed(2));
         const { data, error } = await supabase.from('users').update({ [column]: updatedValue }).eq('id', req.params.id).select('*').single();
         if (error) throw error;
         return { status: 200 as const, email: target.email, user: data };
@@ -2304,7 +2418,12 @@ app.post('/api/admin/users/:id/balance', requireAdmin, async (req: Authenticated
         const target = localFallbackStore.findUserById(req.params.id);
         if (!target) return { status: 404 as const, error: 'Target user not found.' };
         const current = Number(target[column] || 0);
-        const updatedValue = operation === 'set' ? value : Math.max(0, current + value);
+        const updatedValue =
+          operation === 'set'
+            ? normalizedValue
+            : operation === 'subtract'
+            ? Number(Math.max(0, current - normalizedValue).toFixed(2))
+            : Number(Math.max(0, current + normalizedValue).toFixed(2));
         const updated = localFallbackStore.updateUser(req.params.id, { [column]: updatedValue });
         return { status: 200 as const, email: target.email, user: updated };
       }

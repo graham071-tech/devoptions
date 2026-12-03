@@ -1374,11 +1374,47 @@ export class AuthClient {
     return data.user;
   }
 
+  public async withdrawFunds(payload: {
+    amountUSD?: number;
+    method: 'mpesa' | 'bank';
+    phone?: string;
+    bankName?: string;
+    accountNumber?: string;
+  }): Promise<{
+    status: string;
+    message: string;
+    reference: string;
+    amountUSD: number;
+    realBalance: number;
+    user?: AuthUser;
+  }> {
+    if (!this.isAuthenticated()) throw new Error('Authentication required');
+
+    const res = await this.authorizedFetch(
+      '/api/user/withdraw',
+      { method: 'POST', body: JSON.stringify(payload) },
+      { 'Content-Type': 'application/json' }
+    );
+
+    const data = await this.readResponse(res);
+    if (!res.ok) {
+      throw new Error(data.error || 'Could not process withdrawal');
+    }
+
+    if (data.user) {
+      this.updateCachedUser(normalizeUser(data.user), 'withdrawal_balance_sync');
+    } else if (this.currentUser && typeof data.realBalance === 'number') {
+      this.updateCachedUser({ ...this.currentUser, realBalance: data.realBalance }, 'withdrawal_balance_sync');
+    }
+
+    return data;
+  }
+
   public async adjustUserBalance(
     userId: string,
     accountType: 'demo' | 'real',
     amount: number,
-    operation: 'add' | 'set' = 'add'
+    operation: 'add' | 'set' | 'subtract' = 'add'
   ): Promise<AuthUser> {
     if (!this.isAuthenticated()) throw new Error('Authentication required');
 
@@ -1394,7 +1430,7 @@ export class AuthClient {
     }
 
     if (userId === this.currentUser?.id && data.user) {
-      this.updateCachedUser(data.user, 'admin_self_balance_update');
+      this.updateCachedUser(normalizeUser(data.user), 'admin_self_balance_update');
     }
 
     return data.user;

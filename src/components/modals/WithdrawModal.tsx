@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Transaction, UserProfile } from '../../types/trading';
 import { storage } from '../../services/storage';
 import { audioEffects } from '../../services/audioEffects';
+import { authClient, AuthUser } from '../../services/authClient';
 import { useToast } from '../common/ToastNotification';
 import {
   X,
@@ -12,7 +13,7 @@ import {
   ShieldCheck,
   RefreshCw,
   ArrowRight,
-  DollarSign,
+  Crown,
 } from 'lucide-react';
 
 interface WithdrawModalProps {
@@ -20,6 +21,7 @@ interface WithdrawModalProps {
   onClose: () => void;
   profile: UserProfile;
   onProfileUpdate: (updated: UserProfile) => void;
+  authUser?: AuthUser | null;
 }
 
 const USD_TO_KES_RATE = 130.0;
@@ -30,82 +32,138 @@ export const WithdrawModal: React.FC<WithdrawModalProps> = ({
   onClose,
   profile,
   onProfileUpdate,
+  authUser,
 }) => {
   const { showToast } = useToast();
   const [method, setMethod] = useState<'mpesa' | 'bank'>('mpesa');
-  const [amountUSD, setAmountUSD] = useState<number>(25);
+  const [amountInput, setAmountInput] = useState<string>('25');
   const [phone, setPhone] = useState<string>('254712345678');
   const [bankName, setBankName] = useState<string>('Standard Chartered');
   const [accountNumber, setAccountNumber] = useState<string>('010203040506');
-  const [accountHolder, setAccountHolder] = useState<string>(profile.name || 'Alex Vance');
 
   const [flowState, setFlowState] = useState<'input' | 'processing' | 'success'>('input');
   const [txRef, setTxRef] = useState<string>('');
+  const [confirmedAmount, setConfirmedAmount] = useState<number>(25);
+  const [submitting, setSubmitting] = useState<boolean>(false);
   const [errorMessage, setErrorMessage] = useState<string>('');
 
   if (!isOpen) return null;
 
+  const isAdmin = authUser?.role === 'admin';
   const availableBalance = profile.realBalance;
-  const feeUSD = 0.0; // Zero withdrawal fee promotion
-  const netAmountUSD = Math.max(0, amountUSD - feeUSD);
+  const parsedAmount = parseFloat(amountInput);
+  const effectiveAmount = isAdmin
+    ? Number.isFinite(parsedAmount) && parsedAmount > 0
+      ? Number(parsedAmount.toFixed(2))
+      : 25
+    : Number.isFinite(parsedAmount)
+    ? Number(parsedAmount.toFixed(2))
+    : 0;
+  const feeUSD = 0.0;
+  const netAmountUSD = Math.max(0, effectiveAmount - feeUSD);
   const netAmountKES = Math.round(netAmountUSD * USD_TO_KES_RATE);
 
-  const handleStartWithdrawal = () => {
-    if (amountUSD < MIN_WITHDRAW_USD) {
-      setErrorMessage(`Minimum withdrawal is $${MIN_WITHDRAW_USD.toFixed(2)} USD.`);
-      return;
-    }
-    if (amountUSD > availableBalance) {
-      setErrorMessage(`Insufficient balance ($${availableBalance.toFixed(2)} available).`);
-      return;
-    }
-    setErrorMessage('');
+  const handleStartWithdrawal = async () => {
+    if (submitting) return;
 
+    if (!isAdmin) {
+      if (!Number.isFinite(parsedAmount) || parsedAmount < MIN_WITHDRAW_USD) {
+        setErrorMessage(`Minimum withdrawal is $${MIN_WITHDRAW_USD.toFixed(2)} USD.`);
+        return;
+      }
+      if (parsedAmount > availableBalance) {
+        setErrorMessage(`Insufficient balance ($${availableBalance.toFixed(2)} available).`);
+        return;
+      }
+      if (method === 'mpesa' && !phone.trim()) {
+        setErrorMessage('Please enter a destination M-Pesa phone number.');
+        return;
+      }
+      if (method === 'bank' && (!bankName.trim() || !accountNumber.trim())) {
+        setErrorMessage('Please enter your bank name and account number.');
+        return;
+      }
+    }
+
+    setErrorMessage('');
+    setSubmitting(true);
     setFlowState('processing');
 
-    setTimeout(() => {
-      const payoutRef = `WD_${Math.floor(1000000 + Math.random() * 9000000)}`;
+    try {
+      let payoutRef = `WD_${Math.floor(1000000 + Math.random() * 9000000)}`;
+      let settledAmount = effectiveAmount;
+      let nextRealBalance = Number(Math.max(0, profile.realBalance - effectiveAmount).toFixed(2));
+
+      if (authClient.isAuthenticated()) {
+        const response = await authClient.withdrawFunds({
+          amountUSD: effectiveAmount,
+          method,
+          phone: phone.trim(),
+          bankName: bankName.trim(),
+          accountNumber: accountNumber.trim(),
+        });
+        payoutRef = response.reference || payoutRef;
+        settledAmount = Number(response.amountUSD ?? effectiveAmount);
+        nextRealBalance = Number(response.realBalance ?? nextRealBalance);
+      }
+
       setTxRef(payoutRef);
+      setConfirmedAmount(settledAmount);
 
       const newTx: Transaction = {
         id: `tx_${Date.now()}`,
         type: 'withdrawal',
-        method: method,
-        amountUSD,
-        amountLocal: method === 'mpesa' ? netAmountKES : undefined,
+        method,
+        amountUSD: settledAmount,
+        amountLocal: method === 'mpesa' ? Math.round(settledAmount * USD_TO_KES_RATE) : undefined,
         localCurrency: method === 'mpesa' ? 'KES' : 'USD',
         feeUSD,
-        netAmountUSD,
+        netAmountUSD: settledAmount,
         status: 'completed',
         reference: payoutRef,
         createdAt: Date.now(),
         details: {
-          phone: method === 'mpesa' ? phone : undefined,
-          bankName: method === 'bank' ? bankName : undefined,
-          accountNumber: method === 'bank' ? accountNumber : undefined,
+          phone: method === 'mpesa' ? (phone.trim() || 'Admin Override') : undefined,
+          bankName: method === 'bank' ? (bankName.trim() || 'Admin Override') : undefined,
+          accountNumber: method === 'bank' ? (accountNumber.trim() || 'Admin Override') : undefined,
         },
       };
 
       storage.addTransaction(newTx);
 
-      const updatedProfile = {
+      const updatedProfile: UserProfile = {
         ...profile,
-        realBalance: Number((profile.realBalance - amountUSD).toFixed(2)),
+        realBalance: nextRealBalance,
       };
       storage.saveUserProfile(updatedProfile);
       onProfileUpdate(updatedProfile);
 
       audioEffects.playTradePlaced();
-      showToast('success', 'Withdrawal Processed', `Disbursed $${amountUSD} via ${method.toUpperCase()} (${payoutRef})`);
+      showToast(
+        'success',
+        'Withdraw Confirmed',
+        `$${settledAmount.toFixed(2)} USD via ${method.toUpperCase()} (${payoutRef})`
+      );
       setFlowState('success');
-    }, 1800);
+    } catch (err: any) {
+      setFlowState('input');
+      setErrorMessage(err?.message || 'Withdrawal request failed. Please try again.');
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   const handleResetModal = () => {
     setFlowState('input');
     setErrorMessage('');
+    setSubmitting(false);
     onClose();
   };
+
+  const destinationLabel =
+    method === 'mpesa'
+      ? phone.trim() || 'Admin Account'
+      : bankName.trim() || 'Admin Bank';
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm select-none">
@@ -113,14 +171,22 @@ export const WithdrawModal: React.FC<WithdrawModalProps> = ({
         {/* Header */}
         <div className="flex items-center justify-between px-5 py-4 border-b border-slate-800">
           <div>
-            <h3 className="font-bold text-slate-100 text-sm">Withdraw Real Funds</h3>
+            <div className="flex items-center gap-2">
+              <h3 className="font-bold text-slate-100 text-sm">Withdraw Real Funds</h3>
+              {isAdmin && (
+                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/40 text-[10px] font-mono font-bold">
+                  <Crown className="w-2.5 h-2.5" />
+                  ADMIN
+                </span>
+              )}
+            </div>
             <span className="text-[11px] text-emerald-400 font-mono font-semibold">
               Withdrawable: ${availableBalance.toFixed(2)} USD
             </span>
           </div>
           <button
             onClick={handleResetModal}
-            className="text-slate-400 hover:text-slate-200 p-1 rounded-lg hover:bg-slate-800 transition-colors"
+            className="text-slate-400 hover:text-slate-200 p-1 rounded-lg hover:bg-slate-800 transition-colors cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
@@ -133,8 +199,9 @@ export const WithdrawModal: React.FC<WithdrawModalProps> = ({
               {/* Withdrawal Method Tabs */}
               <div className="grid grid-cols-2 gap-2 p-1 bg-slate-950 rounded-xl border border-slate-800 text-xs">
                 <button
+                  type="button"
                   onClick={() => setMethod('mpesa')}
-                  className={`flex items-center justify-center gap-2 py-2 px-3 rounded-lg font-semibold transition-all ${
+                  className={`flex items-center justify-center gap-2 py-2 px-3 rounded-lg font-semibold transition-all cursor-pointer ${
                     method === 'mpesa'
                       ? 'bg-emerald-600/20 text-emerald-300 border border-emerald-500/40 shadow-sm'
                       : 'text-slate-400 hover:text-slate-200'
@@ -145,8 +212,9 @@ export const WithdrawModal: React.FC<WithdrawModalProps> = ({
                 </button>
 
                 <button
+                  type="button"
                   onClick={() => setMethod('bank')}
-                  className={`flex items-center justify-center gap-2 py-2 px-3 rounded-lg font-semibold transition-all ${
+                  className={`flex items-center justify-center gap-2 py-2 px-3 rounded-lg font-semibold transition-all cursor-pointer ${
                     method === 'bank'
                       ? 'bg-cyan-600/20 text-cyan-300 border border-cyan-500/40 shadow-sm'
                       : 'text-slate-400 hover:text-slate-200'
@@ -161,7 +229,9 @@ export const WithdrawModal: React.FC<WithdrawModalProps> = ({
               <div className="space-y-1.5 text-xs">
                 <div className="flex items-center justify-between">
                   <label className="text-slate-300 font-medium">Withdrawal Amount (USD)</label>
-                  <span className="text-[11px] text-amber-400 font-mono">Min: $5.00</span>
+                  <span className="text-[11px] text-amber-400 font-mono">
+                    {isAdmin ? 'Admin: No minimum / instant confirm' : 'Min: $5.00'}
+                  </span>
                 </div>
 
                 <div className="relative">
@@ -170,11 +240,11 @@ export const WithdrawModal: React.FC<WithdrawModalProps> = ({
                   </span>
                   <input
                     type="number"
-                    min="5"
-                    max={availableBalance}
-                    step="5"
-                    value={amountUSD}
-                    onChange={(e) => setAmountUSD(Number(e.target.value))}
+                    min={isAdmin ? '0' : '5'}
+                    max={isAdmin ? undefined : availableBalance}
+                    step="any"
+                    value={amountInput}
+                    onChange={(e) => setAmountInput(e.target.value)}
                     className="w-full bg-slate-950 border border-slate-700 rounded-xl pl-8 pr-4 py-2.5 text-slate-100 font-mono text-base font-bold focus:outline-none focus:border-cyan-500"
                   />
                 </div>
@@ -183,9 +253,16 @@ export const WithdrawModal: React.FC<WithdrawModalProps> = ({
                 <div className="flex items-center gap-1.5 pt-1">
                   {[25, 50, 75, 100].map((pct) => (
                     <button
+                      type="button"
                       key={pct}
-                      onClick={() => setAmountUSD(Math.max(5, Math.floor((availableBalance * pct) / 100)))}
-                      className="flex-1 py-1 bg-slate-900 hover:bg-slate-800 border border-slate-800 rounded-lg text-xs font-mono text-slate-300 transition-colors"
+                      onClick={() => {
+                        const base = availableBalance > 0 ? availableBalance : isAdmin ? 100 : 0;
+                        const computed = isAdmin
+                          ? Math.max(5, Math.floor((base * pct) / 100))
+                          : Math.max(5, Math.floor((availableBalance * pct) / 100));
+                        setAmountInput(String(computed));
+                      }}
+                      className="flex-1 py-1 bg-slate-900 hover:bg-slate-800 border border-slate-800 rounded-lg text-xs font-mono text-slate-300 transition-colors cursor-pointer"
                     >
                       {pct}%
                     </button>
@@ -197,7 +274,9 @@ export const WithdrawModal: React.FC<WithdrawModalProps> = ({
               {method === 'mpesa' ? (
                 <div className="space-y-3 pt-1">
                   <div className="space-y-1.5 text-xs">
-                    <label className="text-slate-300 font-medium">Destination M-Pesa Phone</label>
+                    <label className="text-slate-300 font-medium">
+                      Destination M-Pesa Phone {isAdmin && <span className="text-slate-500">(Optional)</span>}
+                    </label>
                     <input
                       type="tel"
                       value={phone}
@@ -223,7 +302,9 @@ export const WithdrawModal: React.FC<WithdrawModalProps> = ({
               ) : (
                 <div className="space-y-2.5 pt-1 text-xs">
                   <div>
-                    <label className="text-slate-400 block font-medium mb-1">Bank Name</label>
+                    <label className="text-slate-400 block font-medium mb-1">
+                      Bank Name {isAdmin && <span className="text-slate-500">(Optional)</span>}
+                    </label>
                     <input
                       type="text"
                       value={bankName}
@@ -232,7 +313,9 @@ export const WithdrawModal: React.FC<WithdrawModalProps> = ({
                     />
                   </div>
                   <div>
-                    <label className="text-slate-400 block font-medium mb-1">Account Number</label>
+                    <label className="text-slate-400 block font-medium mb-1">
+                      Account Number {isAdmin && <span className="text-slate-500">(Optional)</span>}
+                    </label>
                     <input
                       type="text"
                       value={accountNumber}
@@ -252,11 +335,12 @@ export const WithdrawModal: React.FC<WithdrawModalProps> = ({
 
               {/* Submit CTA */}
               <button
+                type="button"
                 onClick={handleStartWithdrawal}
-                disabled={availableBalance < MIN_WITHDRAW_USD}
-                className="w-full py-3 px-4 bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white font-bold rounded-xl text-xs transition-all shadow-lg shadow-cyan-950/40 flex items-center justify-center gap-2"
+                disabled={submitting || (!isAdmin && availableBalance < MIN_WITHDRAW_USD)}
+                className="w-full py-3 px-4 bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white font-bold rounded-xl text-xs transition-all shadow-lg shadow-cyan-950/40 flex items-center justify-center gap-2 cursor-pointer"
               >
-                <span>Confirm Withdrawal of ${netAmountUSD}.00 USD</span>
+                <span>Confirm Withdrawal of ${netAmountUSD.toFixed(2)} USD</span>
                 <ArrowRight className="w-4 h-4" />
               </button>
             </>
@@ -283,10 +367,10 @@ export const WithdrawModal: React.FC<WithdrawModalProps> = ({
               </div>
               <div className="space-y-1">
                 <h4 className="font-bold text-slate-100 text-base">
-                  Withdrawal Successfully Disbursed!
+                  Withdraw Confirmed
                 </h4>
                 <p className="font-mono text-emerald-400 font-bold text-sm">
-                  -${amountUSD}.00 USD Sent
+                  -${confirmedAmount.toFixed(2)} USD Sent
                 </p>
               </div>
 
@@ -297,7 +381,7 @@ export const WithdrawModal: React.FC<WithdrawModalProps> = ({
                 </div>
                 <div className="flex justify-between text-slate-400">
                   <span>Destination:</span>
-                  <span className="text-slate-200">{method === 'mpesa' ? phone : bankName}</span>
+                  <span className="text-slate-200">{destinationLabel}</span>
                 </div>
                 <div className="flex justify-between text-slate-400">
                   <span>Remaining Balance:</span>
@@ -306,8 +390,9 @@ export const WithdrawModal: React.FC<WithdrawModalProps> = ({
               </div>
 
               <button
+                type="button"
                 onClick={handleResetModal}
-                className="w-full py-2.5 bg-slate-800 hover:bg-slate-700 text-slate-100 font-semibold rounded-xl text-xs transition-colors"
+                className="w-full py-2.5 bg-slate-800 hover:bg-slate-700 text-slate-100 font-semibold rounded-xl text-xs transition-colors cursor-pointer"
               >
                 Back to Trading
               </button>

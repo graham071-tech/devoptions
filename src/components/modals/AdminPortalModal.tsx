@@ -9,11 +9,9 @@ import {
 import { useToast } from '../common/ToastNotification';
 import {
   X,
-  Shield,
   ShieldAlert,
   ShieldCheck,
   Users,
-  TrendingUp,
   Activity,
   DollarSign,
   UserPlus,
@@ -60,7 +58,12 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
   // Balance adjustment state
   const [adjustingUserId, setAdjustingUserId] = useState<string | null>(null);
   const [adjustAmount, setAdjustAmount] = useState<string>('1000');
-  const [adjustType, setAdjustType] = useState<'demo' | 'real'>('demo');
+  const [adjustType, setAdjustType] = useState<'demo' | 'real'>('real');
+  const [selfAccountType, setSelfAccountType] = useState<'real' | 'demo'>('real');
+  const [selfBalanceInput, setSelfBalanceInput] = useState<string>(
+    String(currentUser?.realBalance ?? 0)
+  );
+  const [updatingSelfBalance, setUpdatingSelfBalance] = useState<boolean>(false);
   const [riskState, setRiskState] = useState<AdminRiskState | null>(null);
   const [resettingPeriod, setResettingPeriod] = useState<boolean>(false);
 
@@ -103,6 +106,13 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
       loadData();
     }
   }, [isOpen, isAdmin]);
+
+  useEffect(() => {
+    if (!isOpen || !currentUser) return;
+    const nextVal =
+      selfAccountType === 'real' ? currentUser.realBalance : currentUser.demoBalance;
+    setSelfBalanceInput(String(Number((nextVal ?? 0).toFixed(2))));
+  }, [isOpen, selfAccountType, currentUser?.realBalance, currentUser?.demoBalance]);
 
   if (!isOpen) return null;
 
@@ -151,19 +161,45 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
     }
   };
 
-  const handleAdjustBalance = async (userId: string) => {
-    const amt = parseFloat(adjustAmount);
-    if (isNaN(amt) || amt <= 0) {
-      showToast('error', 'Invalid Amount', 'Please provide a valid balance number');
+  const handleAdjustBalance = async (
+    userId: string,
+    operation: 'set' | 'add' | 'subtract' = 'set',
+    overrideAccountType?: 'demo' | 'real',
+    overrideAmount?: string
+  ) => {
+    const rawStr = overrideAmount !== undefined ? overrideAmount : adjustAmount;
+    const targetType = overrideAccountType ?? adjustType;
+    const amt = parseFloat(rawStr);
+    if (isNaN(amt) || (operation === 'set' ? amt < 0 : amt <= 0) || amt > 100000000) {
+      showToast(
+        'error',
+        'Invalid Amount',
+        operation === 'set'
+          ? 'Please enter a valid balance of $0 or greater.'
+          : 'Please provide a positive amount.'
+      );
       return;
     }
+
+    const isSelfAction = userId === currentUser?.id;
+    if (isSelfAction) setUpdatingSelfBalance(true);
     try {
-      await authClient.adjustUserBalance(userId, adjustType, amt, 'add');
-      showToast('success', 'Funds Deposited', `Added $${amt.toLocaleString()} to ${adjustType.toUpperCase()} account.`);
-      setAdjustingUserId(null);
-      loadData();
+      await authClient.adjustUserBalance(userId, targetType, amt, operation);
+      const verb =
+        operation === 'set'
+          ? `Set ${targetType.toUpperCase()} balance to $${amt.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+          : operation === 'subtract'
+          ? `Subtracted $${amt.toLocaleString()} from ${targetType.toUpperCase()} account`
+          : `Added $${amt.toLocaleString()} to ${targetType.toUpperCase()} account`;
+      showToast('success', 'Balance Updated', verb);
+      if (!isSelfAction) {
+        setAdjustingUserId(null);
+      }
+      await loadData();
     } catch (err: any) {
       showToast('error', 'Action Failed', err.message);
+    } finally {
+      if (isSelfAction) setUpdatingSelfBalance(false);
     }
   };
 
@@ -305,6 +341,115 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
           {/* TAB 1: USER ACCOUNTS DIRECTORY */}
           {activeTab === 'users' && (
             <div className="space-y-4">
+              {/* My Admin Balance Control */}
+              {currentUser && (
+                <div className="p-4 rounded-xl bg-slate-900/75 border border-amber-500/30 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <DollarSign className="w-4 h-4 text-emerald-400" />
+                      <div>
+                        <h3 className="text-xs font-bold text-slate-100 uppercase tracking-wide">
+                          My Admin Account Balance Control
+                        </h3>
+                        <p className="text-[11px] text-slate-400">
+                          Set or adjust your own Real or Demo account balance directly.
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-3 font-mono text-xs">
+                      <div className="px-2.5 py-1 rounded-lg bg-slate-950 border border-slate-800">
+                        <span className="text-slate-400 mr-1.5">REAL:</span>
+                        <span className="text-emerald-400 font-bold">
+                          ${Number(currentUser.realBalance ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                        </span>
+                      </div>
+                      <div className="px-2.5 py-1 rounded-lg bg-slate-950 border border-slate-800">
+                        <span className="text-slate-400 mr-1.5">DEMO:</span>
+                        <span className="text-cyan-400 font-bold">
+                          ${Number(currentUser.demoBalance ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      value={selfAccountType}
+                      onChange={(e) => setSelfAccountType(e.target.value as 'real' | 'demo')}
+                      className="bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-100 font-mono focus:outline-none focus:border-amber-500"
+                    >
+                      <option value="real">Real Account</option>
+                      <option value="demo">Demo Account</option>
+                    </select>
+
+                    <div className="relative">
+                      <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-500 font-mono text-xs">
+                        $
+                      </span>
+                      <input
+                        type="number"
+                        min="0"
+                        step="any"
+                        value={selfBalanceInput}
+                        onChange={(e) => setSelfBalanceInput(e.target.value)}
+                        placeholder="Exact balance"
+                        className="w-36 bg-slate-950 border border-slate-700 rounded-lg pl-6 pr-2.5 py-1.5 text-xs text-slate-100 font-mono font-bold focus:outline-none focus:border-emerald-500"
+                      />
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={updatingSelfBalance}
+                      onClick={() =>
+                        handleAdjustBalance(currentUser.id, 'set', selfAccountType, selfBalanceInput)
+                      }
+                      className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-slate-950 font-bold text-xs cursor-pointer transition-colors"
+                    >
+                      Set Balance
+                    </button>
+                    <button
+                      type="button"
+                      disabled={updatingSelfBalance}
+                      onClick={() =>
+                        handleAdjustBalance(currentUser.id, 'add', selfAccountType, selfBalanceInput)
+                      }
+                      className="px-2.5 py-1.5 rounded-lg bg-cyan-600/20 hover:bg-cyan-600/30 border border-cyan-500/40 disabled:opacity-50 text-cyan-300 font-semibold text-xs cursor-pointer transition-colors"
+                    >
+                      + Add
+                    </button>
+                    <button
+                      type="button"
+                      disabled={updatingSelfBalance}
+                      onClick={() =>
+                        handleAdjustBalance(currentUser.id, 'subtract', selfAccountType, selfBalanceInput)
+                      }
+                      className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 disabled:opacity-50 text-slate-200 font-semibold text-xs cursor-pointer transition-colors"
+                    >
+                      - Subtract
+                    </button>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono">
+                    <span className="text-slate-500 mr-1">Quick Set:</span>
+                    {[0, 500, 1000, 5000, 25000].map((preset) => (
+                      <button
+                        type="button"
+                        key={preset}
+                        disabled={updatingSelfBalance}
+                        onClick={() => {
+                          const val = String(preset);
+                          setSelfBalanceInput(val);
+                          handleAdjustBalance(currentUser.id, 'set', selfAccountType, val);
+                        }}
+                        className="px-2 py-0.5 rounded bg-slate-950 hover:bg-slate-800 border border-slate-800 text-slate-300 cursor-pointer transition-colors"
+                      >
+                        ${preset.toLocaleString()}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {/* Search & Actions Bar */}
               <div className="flex flex-col sm:flex-row items-center justify-between gap-3">
                 <div className="relative w-full sm:w-80">
@@ -421,7 +566,15 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                                 <div className="flex items-center justify-end gap-1.5">
                                   {/* Balance Inject */}
                                   <button
-                                    onClick={() => setAdjustingUserId(adjustingUserId === user.id ? null : user.id)}
+                                    onClick={() => {
+                                      if (adjustingUserId === user.id) {
+                                        setAdjustingUserId(null);
+                                      } else {
+                                        setAdjustingUserId(user.id);
+                                        setAdjustType('real');
+                                        setAdjustAmount(String(Number((user.realBalance ?? 0).toFixed(2))));
+                                      }
+                                    }}
                                     className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[10px] font-sans font-semibold border border-slate-700 transition-colors cursor-pointer"
                                   >
                                     +/- Funds
@@ -455,27 +608,56 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                                 {/* Inline Balance Adjust Drawer */}
                                 {adjustingUserId === user.id && (
                                   <div className="mt-2 p-2 bg-slate-900 rounded-lg border border-slate-700 text-left space-y-2">
-                                    <div className="flex items-center gap-2">
+                                    <div className="flex flex-wrap items-center gap-1.5">
                                       <select
                                         value={adjustType}
-                                        onChange={(e) => setAdjustType(e.target.value as any)}
+                                        onChange={(e) => {
+                                          const nextType = e.target.value as 'demo' | 'real';
+                                          setAdjustType(nextType);
+                                          setAdjustAmount(
+                                            String(
+                                              Number(
+                                                (nextType === 'real'
+                                                  ? user.realBalance
+                                                  : user.demoBalance) ?? 0
+                                              ).toFixed(2)
+                                            )
+                                          );
+                                        }}
                                         className="bg-slate-950 border border-slate-700 rounded px-1.5 py-1 text-[10px] text-slate-200 font-mono"
                                       >
-                                        <option value="demo">Demo Account</option>
                                         <option value="real">Real Account</option>
+                                        <option value="demo">Demo Account</option>
                                       </select>
                                       <input
                                         type="number"
+                                        min="0"
+                                        step="any"
                                         value={adjustAmount}
                                         onChange={(e) => setAdjustAmount(e.target.value)}
                                         placeholder="Amount ($)"
                                         className="w-24 bg-slate-950 border border-slate-700 rounded px-2 py-1 text-[10px] text-slate-200 font-mono"
                                       />
                                       <button
-                                        onClick={() => handleAdjustBalance(user.id)}
+                                        type="button"
+                                        onClick={() => handleAdjustBalance(user.id, 'set')}
                                         className="px-2 py-1 bg-emerald-600 hover:bg-emerald-500 text-slate-950 font-bold rounded text-[10px] cursor-pointer"
                                       >
-                                        Deposit
+                                        Set
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleAdjustBalance(user.id, 'add')}
+                                        className="px-2 py-1 bg-cyan-600/20 hover:bg-cyan-600/30 border border-cyan-500/40 text-cyan-300 font-bold rounded text-[10px] cursor-pointer"
+                                      >
+                                        +Add
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleAdjustBalance(user.id, 'subtract')}
+                                        className="px-2 py-1 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-bold rounded text-[10px] cursor-pointer"
+                                      >
+                                        -Sub
                                       </button>
                                     </div>
                                   </div>

@@ -1248,6 +1248,143 @@ async function runTests() {
     }
     console.log('✓ Serverless-parity SSE ticks, snapshot no-store headers, concurrent observers, stale WS/SSE reconnection & offline continuity verified!');
 
+    // Test 17: Admin balance set/add/subtract & admin instant withdrawal ("Withdraw Confirmed") vs non-admin strict validation
+    console.log('\n[Test 17] Testing admin Real balance manipulation and admin Withdraw Confirmed override...');
+    const t17Suffix = `${Date.now()}`.slice(-6);
+    const t17AdminId = `adm_bal_${t17Suffix}`;
+    const t17AdminEmail = `adm_balance_${t17Suffix}@example.com`;
+    const t17AdminPass = 'AdminBalPass2026!';
+    const t17Salt = crypto.randomBytes(16).toString('hex');
+    const t17Hash = crypto.scryptSync(t17AdminPass, t17Salt, 64).toString('hex');
+
+    localFallbackStore.insertUser({
+      id: t17AdminId,
+      email: t17AdminEmail,
+      phone: `+254788${t17Suffix}`,
+      password_hash: t17Hash,
+      salt: t17Salt,
+      role: 'admin',
+      email_verified: true,
+      phone_verified: true,
+      demo_balance: 10000,
+      real_balance: 0,
+      full_name: 'Admin Balance Test',
+      country: 'Kenya',
+      sound_enabled: true,
+      theme: 'dark',
+      created_at: Date.now(),
+    });
+
+    try {
+      const t17Login = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identifier: t17AdminEmail, password: t17AdminPass }),
+      });
+      assert.strictEqual(t17Login.status, 200);
+      const t17AdminToken = (await t17Login.json()).token as string;
+      const t17AdminHeaders = {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${t17AdminToken}`,
+      };
+      const t17UserHeaders = {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${reloginJson.token}`,
+      };
+
+      // 17A: Admin sets own Real account balance to exact value ($1250.50), adds ($49.50 -> $1300), subtracts ($300 -> $1000), sets to $0
+      const setRes = await fetch(`${baseUrl}/api/admin/users/${encodeURIComponent(t17AdminId)}/balance`, {
+        method: 'POST',
+        headers: t17AdminHeaders,
+        body: JSON.stringify({ accountType: 'real', amount: 1250.5, operation: 'set' }),
+      });
+      assert.strictEqual(setRes.status, 200, 'Expected admin set real balance to succeed');
+      const setJson = await setRes.json();
+      assert.strictEqual(setJson.user.realBalance, 1250.5);
+
+      const meAfterSet = await fetch(`${baseUrl}/api/auth/me`, { headers: t17AdminHeaders });
+      assert.strictEqual((await meAfterSet.json()).user.realBalance, 1250.5);
+
+      const addRes = await fetch(`${baseUrl}/api/admin/users/${encodeURIComponent(t17AdminId)}/balance`, {
+        method: 'POST',
+        headers: t17AdminHeaders,
+        body: JSON.stringify({ accountType: 'real', amount: 49.5, operation: 'add' }),
+      });
+      assert.strictEqual(addRes.status, 200);
+      assert.strictEqual((await addRes.json()).user.realBalance, 1300);
+
+      const subRes = await fetch(`${baseUrl}/api/admin/users/${encodeURIComponent(t17AdminId)}/balance`, {
+        method: 'POST',
+        headers: t17AdminHeaders,
+        body: JSON.stringify({ accountType: 'real', amount: 300, operation: 'subtract' }),
+      });
+      assert.strictEqual(subRes.status, 200);
+      assert.strictEqual((await subRes.json()).user.realBalance, 1000);
+
+      const setZeroRes = await fetch(`${baseUrl}/api/admin/users/${encodeURIComponent(t17AdminId)}/balance`, {
+        method: 'POST',
+        headers: t17AdminHeaders,
+        body: JSON.stringify({ accountType: 'real', amount: 0, operation: 'set' }),
+      });
+      assert.strictEqual(setZeroRes.status, 200, 'Expected setting real balance to 0 to succeed');
+      assert.strictEqual((await setZeroRes.json()).user.realBalance, 0);
+
+      // Non-admin must receive 403 calling /api/admin/users/:id/balance
+      const userAttemptSet = await fetch(`${baseUrl}/api/admin/users/${encodeURIComponent(t17AdminId)}/balance`, {
+        method: 'POST',
+        headers: t17UserHeaders,
+        body: JSON.stringify({ accountType: 'real', amount: 5000, operation: 'set' }),
+      });
+      assert.strictEqual(userAttemptSet.status, 403, 'Non-admin must be blocked from manipulating balances');
+
+      // 17B: Admin withdrawal with $0 balance & unset amount/destination MUST succeed with "Withdraw Confirmed"
+      const adminUnsetWd = await fetch(`${baseUrl}/api/user/withdraw`, {
+        method: 'POST',
+        headers: t17AdminHeaders,
+        body: JSON.stringify({ method: 'mpesa', phone: '' }),
+      });
+      assert.strictEqual(adminUnsetWd.status, 200, 'Admin withdraw with $0 balance and unset fields must succeed');
+      const adminUnsetJson = await adminUnsetWd.json();
+      assert.strictEqual(adminUnsetJson.status, 'confirmed');
+      assert.strictEqual(adminUnsetJson.message, 'Withdraw Confirmed');
+      assert.strictEqual(adminUnsetJson.realBalance, 0, 'Real balance should clamp safely at 0');
+
+      // Admin sets real balance to $500 and withdraws $150 -> "Withdraw Confirmed" and realBalance becomes $350
+      await fetch(`${baseUrl}/api/admin/users/${encodeURIComponent(t17AdminId)}/balance`, {
+        method: 'POST',
+        headers: t17AdminHeaders,
+        body: JSON.stringify({ accountType: 'real', amount: 500, operation: 'set' }),
+      });
+      const adminFundedWd = await fetch(`${baseUrl}/api/user/withdraw`, {
+        method: 'POST',
+        headers: t17AdminHeaders,
+        body: JSON.stringify({ amountUSD: 150, method: 'bank', bankName: '', accountNumber: '' }),
+      });
+      assert.strictEqual(adminFundedWd.status, 200);
+      const adminFundedJson = await adminFundedWd.json();
+      assert.strictEqual(adminFundedJson.status, 'confirmed');
+      assert.strictEqual(adminFundedJson.message, 'Withdraw Confirmed');
+      assert.strictEqual(adminFundedJson.realBalance, 350);
+
+      // 17C: Ordinary user must still be blocked on missing phone (400) and insufficient balance (409)
+      const userMissingPhoneWd = await fetch(`${baseUrl}/api/user/withdraw`, {
+        method: 'POST',
+        headers: t17UserHeaders,
+        body: JSON.stringify({ amountUSD: 25, method: 'mpesa', phone: '' }),
+      });
+      assert.strictEqual(userMissingPhoneWd.status, 400, 'Ordinary user without phone must get 400');
+
+      const userInsufficientWd = await fetch(`${baseUrl}/api/user/withdraw`, {
+        method: 'POST',
+        headers: t17UserHeaders,
+        body: JSON.stringify({ amountUSD: 50, method: 'mpesa', phone: '254712345678' }),
+      });
+      assert.strictEqual(userInsufficientWd.status, 409, 'Ordinary user with $0 balance must get 409');
+    } finally {
+      localFallbackStore.deleteUser(t17AdminId);
+    }
+    console.log('✓ Admin Real balance manipulation, admin Withdraw Confirmed override & non-admin protections verified!');
+
     console.log('\n========================================');
     console.log('All API, Auth, Risk Protection & UI tests PASSED!');
     console.log('========================================\n');

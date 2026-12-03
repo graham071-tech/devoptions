@@ -729,6 +729,7 @@ function TradingAppContent() {
         onClose={() => setIsWithdrawModalOpen(false)}
         profile={profile}
         onProfileUpdate={setProfile}
+        authUser={authUser}
       />
 
       {/* 3. Copy Trading Modal */}
