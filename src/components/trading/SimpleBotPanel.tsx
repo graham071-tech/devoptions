@@ -65,6 +65,7 @@ interface SimpleBotPanelProps {
   onScanAndTradeForMe: () => void;
   isScanning: boolean;
   activeTradesCount: number;
+  isPlacingTrade?: boolean;
   onManualTrade?: (type: ContractType, stake?: number, durationTicks?: number) => void;
   adminRiskState?: AdminRiskState | null;
   externalBotConfig?: BotConfig | null;
@@ -88,6 +89,7 @@ export const SimpleBotPanel: React.FC<SimpleBotPanelProps> = ({
   onScanMarket,
   onScanAndTradeForMe,
   activeTradesCount,
+  isPlacingTrade = false,
   onManualTrade,
   adminRiskState,
   externalBotConfig,
@@ -114,14 +116,14 @@ export const SimpleBotPanel: React.FC<SimpleBotPanelProps> = ({
     if (!adminRiskState?.enabled) return;
     const nextAdminMaxLoss = adminRiskState.configuredMaxLoss;
     if (
-      prevAdminMaxLossRef.current !== null &&
-      prevAdminMaxLossRef.current !== nextAdminMaxLoss &&
-      !isRunning
+      (prevAdminMaxLossRef.current === null || prevAdminMaxLossRef.current !== nextAdminMaxLoss) &&
+      !isRunning &&
+      !externalBotConfig
     ) {
       setMaxLoss(nextAdminMaxLoss);
     }
     prevAdminMaxLossRef.current = nextAdminMaxLoss;
-  }, [adminRiskState?.enabled, adminRiskState?.configuredMaxLoss, isRunning]);
+  }, [adminRiskState?.enabled, adminRiskState?.configuredMaxLoss, isRunning, externalBotConfig]);
 
   useEffect(() => {
     if (!externalBotConfig) return;
@@ -136,33 +138,42 @@ export const SimpleBotPanel: React.FC<SimpleBotPanelProps> = ({
   useEffect(() => {
     storage.saveBotPreferences({
       executionMode,
-      stake,
+      stake: Number.isFinite(stake) && stake > 0 ? Number(stake.toFixed(2)) : 5,
       contractType,
       durationTicks,
-      targetProfit,
-      maxLoss,
+      targetProfit: Number.isFinite(targetProfit) && targetProfit > 0 ? targetProfit : 20,
+      maxLoss: Number.isFinite(maxLoss) && maxLoss > 0 ? maxLoss : 100,
     });
   }, [executionMode, stake, contractType, durationTicks, targetProfit, maxLoss]);
 
   const payoutRate = market.payoutRate || 0.95;
-  const safeStake = Number.isFinite(stake) && stake > 0 ? stake : 0;
-  const estimatedProfit = Number((safeStake * payoutRate).toFixed(2));
-  const estimatedPayout = Number((safeStake + estimatedProfit).toFixed(2));
+  const safeStake = Number.isFinite(stake) && stake > 0 ? Number(stake.toFixed(2)) : 0;
+  const estimatedPayout = Number((safeStake * (1 + payoutRate)).toFixed(2));
+  const estimatedProfit = Number((estimatedPayout - safeStake).toFixed(2));
 
   const adjustStake = (delta: number) => {
     if (isRunning) return;
     const min = market.minStake || 1;
-    setStake((prev) => Math.max(min, Number((prev + delta).toFixed(2))));
+    setStake((prev) => {
+      const base = Number.isFinite(prev) ? prev : min;
+      return Math.max(min, Number((base + delta).toFixed(2)));
+    });
   };
 
   const adjustTargetProfit = (delta: number) => {
     if (isRunning) return;
-    setTargetProfit((prev) => Math.max(1, prev + delta));
+    setTargetProfit((prev) => {
+      const base = Number.isFinite(prev) ? prev : 20;
+      return Math.max(1, base + delta);
+    });
   };
 
   const adjustMaxLoss = (delta: number) => {
     if (isRunning) return;
-    setMaxLoss((prev) => Math.max(1, prev + delta));
+    setMaxLoss((prev) => {
+      const base = Number.isFinite(prev) ? prev : 100;
+      return Math.max(1, base + delta);
+    });
   };
 
   const hasPeriodLock = Boolean(
@@ -182,6 +193,8 @@ export const SimpleBotPanel: React.FC<SimpleBotPanelProps> = ({
 
   const handleStart = () => {
     setValidationError('');
+    const minStake = market.minStake || 1;
+    const cleanStake = Number.isFinite(stake) ? Number(stake.toFixed(2)) : NaN;
 
     if (tradingMode === 'real' && !authClient.isAuthenticated()) {
       setValidationError('Please sign in to run the automated bot on your Real account.');
@@ -190,6 +203,18 @@ export const SimpleBotPanel: React.FC<SimpleBotPanelProps> = ({
     if (hasDailyTradeLimit) {
       const dailyLimit = adminRiskState?.maxDailyTrades || 50;
       setValidationError(`Daily maximum of ${dailyLimit} trades reached. Trading resumes tomorrow.`);
+      return;
+    }
+    if (!Number.isFinite(cleanStake) || cleanStake < minStake) {
+      setValidationError(`Minimum stake for ${market.displayName} is $${minStake}.00.`);
+      return;
+    }
+    if (!Number.isFinite(targetProfit) || targetProfit <= 0) {
+      setValidationError('Please enter a positive Target Profit amount ($).');
+      return;
+    }
+    if (!Number.isFinite(maxLoss) || maxLoss <= 0) {
+      setValidationError('Please enter a positive Maximum Loss limit ($).');
       return;
     }
     if (adminRiskState?.enabled) {
@@ -205,44 +230,44 @@ export const SimpleBotPanel: React.FC<SimpleBotPanelProps> = ({
         );
         return;
       }
-      if (stake > adminRiskState.remainingLossAllowance) {
+      if (cleanStake > adminRiskState.remainingLossAllowance) {
         setValidationError(
-          `Stake ($${stake.toFixed(2)}) exceeds remaining max loss allowance ($${adminRiskState.remainingLossAllowance.toFixed(2)}).`
+          `Stake ($${cleanStake.toFixed(2)}) exceeds remaining max loss allowance ($${adminRiskState.remainingLossAllowance.toFixed(2)}).`
         );
         return;
       }
     }
-    if (targetProfit <= 0 || isNaN(targetProfit)) {
-      setValidationError('Please enter a positive Target Profit amount ($).');
-      return;
-    }
-    if (maxLoss <= 0 || isNaN(maxLoss)) {
-      setValidationError('Please enter a positive Maximum Loss limit ($).');
-      return;
-    }
-    if (stake < (market.minStake || 1)) {
-      setValidationError(`Minimum stake for ${market.displayName} is $${market.minStake || 1}.00.`);
-      return;
-    }
-    if (stake > availableBalance) {
-      setValidationError(`Stake ($${stake}) exceeds available balance ($${availableBalance.toFixed(2)}).`);
+    if (cleanStake > availableBalance) {
+      setValidationError(`Stake ($${cleanStake.toFixed(2)}) exceeds available balance ($${availableBalance.toFixed(2)}).`);
       return;
     }
 
     onStartBot({
       targetProfit,
       maxLoss,
-      stake,
+      stake: cleanStake,
       contractType,
       durationTicks,
     });
   };
 
   const handleManualClick = (type: ContractType) => {
+    if (isPlacingTrade) return;
     setValidationError('');
+    const minStake = market.minStake || 1;
+    const cleanStake = Number.isFinite(stake) ? Number(stake.toFixed(2)) : NaN;
+
+    if (tradingMode === 'real' && !authClient.isAuthenticated()) {
+      setValidationError('Please sign in before placing trades on your Real account.');
+      return;
+    }
     if (hasDailyTradeLimit) {
       const dailyLimit = adminRiskState?.maxDailyTrades || 50;
       setValidationError(`Daily maximum of ${dailyLimit} trades reached. Trading resumes tomorrow.`);
+      return;
+    }
+    if (!Number.isFinite(cleanStake) || cleanStake < minStake) {
+      setValidationError(`Minimum stake for ${market.displayName} is $${minStake}.00.`);
       return;
     }
     if (adminRiskState?.enabled) {
@@ -252,23 +277,19 @@ export const SimpleBotPanel: React.FC<SimpleBotPanelProps> = ({
         );
         return;
       }
-      if (stake > adminRiskState.remainingLossAllowance) {
+      if (cleanStake > adminRiskState.remainingLossAllowance) {
         setValidationError(
-          `Trade blocked: stake ($${stake.toFixed(2)}) exceeds remaining max loss allowance ($${adminRiskState.remainingLossAllowance.toFixed(2)}).`
+          `Trade blocked: stake ($${cleanStake.toFixed(2)}) exceeds remaining max loss allowance ($${adminRiskState.remainingLossAllowance.toFixed(2)}).`
         );
         return;
       }
     }
-    if (stake < (market.minStake || 1)) {
-      setValidationError(`Minimum stake for ${market.displayName} is $${market.minStake || 1}.00.`);
-      return;
-    }
-    if (stake > availableBalance) {
-      setValidationError(`Stake ($${stake}) exceeds available balance ($${availableBalance.toFixed(2)}).`);
+    if (cleanStake > availableBalance) {
+      setValidationError(`Stake ($${cleanStake.toFixed(2)}) exceeds available balance ($${availableBalance.toFixed(2)}).`);
       return;
     }
     if (onManualTrade) {
-      onManualTrade(type, stake, durationTicks);
+      onManualTrade(type, cleanStake, durationTicks);
     }
   };
 
@@ -710,20 +731,22 @@ export const SimpleBotPanel: React.FC<SimpleBotPanelProps> = ({
         <div className="flex items-center gap-1.5 w-full">
           <button
             type="button"
+            disabled={isPlacingTrade}
             onClick={() => handleManualClick('CALL')}
-            className="flex-1 min-w-0 h-9 flex items-center justify-center gap-1.5 px-3 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-xs uppercase tracking-wide transition-colors cursor-pointer"
+            className="flex-1 min-w-0 h-9 flex items-center justify-center gap-1.5 px-3 rounded-md bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 disabled:cursor-wait text-white font-semibold text-xs uppercase tracking-wide transition-colors cursor-pointer"
           >
             <ArrowUpRight className="w-4 h-4 stroke-[2.2]" />
-            <span>Rise</span>
+            <span>{isPlacingTrade ? 'Placing...' : 'Rise'}</span>
           </button>
 
           <button
             type="button"
+            disabled={isPlacingTrade}
             onClick={() => handleManualClick('PUT')}
-            className="flex-1 min-w-0 h-9 flex items-center justify-center gap-1.5 px-3 rounded-md bg-rose-600 hover:bg-rose-500 text-white font-semibold text-xs uppercase tracking-wide transition-colors cursor-pointer"
+            className="flex-1 min-w-0 h-9 flex items-center justify-center gap-1.5 px-3 rounded-md bg-rose-600 hover:bg-rose-500 disabled:opacity-60 disabled:cursor-wait text-white font-semibold text-xs uppercase tracking-wide transition-colors cursor-pointer"
           >
             <ArrowDownRight className="w-4 h-4 stroke-[2.2]" />
-            <span>Fall</span>
+            <span>{isPlacingTrade ? 'Placing...' : 'Fall'}</span>
           </button>
         </div>
       )}

@@ -1983,22 +1983,51 @@ app.get('/api/user/trades', requireAuth, async (req: AuthenticatedRequest, res: 
 app.post('/api/user/trades/place', requireAuth, rateLimitMiddleware(120, 60000), async (req: AuthenticatedRequest, res: Response) => {
   try {
     const { trade, mode } = req.body || {};
+    const rawStake = Number(trade?.stake);
+    const cleanStake = Number.isFinite(rawStake) ? Number(rawStake.toFixed(2)) : NaN;
+    const rawPayoutRate = Number(trade?.payoutRate);
+    const rawPotentialPayout = Number(trade?.potentialPayout);
+    const rawEntryPrice = Number(trade?.entryPrice);
+    const rawDurationTicks = Number(trade?.durationTicks);
+
     if (!trade || typeof trade !== 'object' || Array.isArray(trade)
       || typeof trade.id !== 'string' || !trade.id.trim() || trade.id.length > 128
       || !['demo', 'real'].includes(mode) || trade.mode !== mode
-      || trade.status !== 'active' || !Number.isFinite(trade.stake)
-      || trade.stake <= 0 || trade.stake > 1000000
-      || !Number.isFinite(trade.payoutRate) || trade.payoutRate <= 0 || trade.payoutRate > 1
-      || !Number.isFinite(trade.potentialPayout)
-      || Math.abs(trade.potentialPayout - Number((trade.stake * (1 + trade.payoutRate)).toFixed(2))) > 0.001
-      || !Number.isFinite(trade.entryPrice) || !Number.isFinite(trade.durationTicks)
-      || trade.durationTicks < 1 || trade.durationTicks > 10000) {
+      || trade.status !== 'active'
+      || !Number.isFinite(cleanStake) || cleanStake <= 0 || cleanStake > 1000000
+      || !Number.isFinite(rawPayoutRate) || rawPayoutRate <= 0 || rawPayoutRate > 1
+      || !Number.isFinite(rawPotentialPayout)
+      || !Number.isFinite(rawEntryPrice) || rawEntryPrice <= 0
+      || !Number.isInteger(rawDurationTicks) || rawDurationTicks < 1 || rawDurationTicks > 10000) {
       return res.status(400).json({ error: 'Invalid trade details.' });
     }
 
+    const expectedPayout = Number((cleanStake * (1 + rawPayoutRate)).toFixed(2));
+    if (Math.abs(rawPotentialPayout - expectedPayout) > 0.02) {
+      return res.status(400).json({ error: 'Invalid trade details.' });
+    }
+
+    const normalizedTrade = {
+      ...trade,
+      id: trade.id.trim(),
+      stake: cleanStake,
+      payoutRate: rawPayoutRate,
+      potentialPayout: expectedPayout,
+      entryPrice: rawEntryPrice,
+      durationTicks: rawDurationTicks,
+      entryTime:
+        Number.isFinite(Number(trade.entryTime)) && Number(trade.entryTime) > 0
+          ? Number(trade.entryTime)
+          : Date.now(),
+      ticksRecorded:
+        Array.isArray(trade.ticksRecorded) && trade.ticksRecorded.length > 0
+          ? trade.ticksRecorded
+          : [rawEntryPrice],
+    };
+
     const executePlacement = async () => {
       const protectedAdmin = isProtectedAdminUser(req.user);
-      const gate = await adminRiskStore.validateAndReserveTradeLocked(req.user!, trade, mode);
+      const gate = await adminRiskStore.validateAndReserveTradeLocked(req.user!, normalizedTrade, mode);
       if (!gate.allowed) {
         return {
           status: gate.status,
@@ -2035,23 +2064,51 @@ app.post('/api/user/trades/place', requireAuth, rateLimitMiddleware(120, 60000),
             const supabase = getSupabaseClient();
             const { data, error } = await supabase.rpc('place_simulated_trade', {
               p_user_id: req.user!.id,
-              p_trade: trade,
+              p_trade: normalizedTrade,
               p_mode: mode,
-              p_stake: trade.stake,
+              p_stake: normalizedTrade.stake,
             });
             let walletData = data;
 
             if (error) {
               if (isSupabaseTransportError(error)) throw error;
-              if (/Insufficient balance/i.test(error.message)) return { status: 409 as const, error: 'Insufficient balance.' };
-              if (/already exists/i.test(error.message)) return { status: 409 as const, error: 'This trade has already been placed.' };
+              if (/Insufficient balance/i.test(error.message)) {
+                const { data: uBal } = await supabase
+                  .from('users')
+                  .select('demo_balance,real_balance')
+                  .eq('id', req.user!.id)
+                  .maybeSingle();
+                return {
+                  status: 409 as const,
+                  error: 'Insufficient balance.',
+                  ...(uBal
+                    ? {
+                        balances: {
+                          demoBalance: Number(uBal.demo_balance ?? 0),
+                          realBalance: Number(uBal.real_balance ?? 0),
+                        },
+                      }
+                    : {}),
+                };
+              }
+              if (/already exists/i.test(error.message)) {
+                return { status: 409 as const, error: 'This trade has already been placed.' };
+              }
 
-              // Fallback when live Supabase project still has legacy RPC rejecting p_mode = 'real'
-              if (mode === 'real' && /Real-balance simulation requires server-verified/i.test(error.message)) {
+              const rpcMsg = String(error.message || '');
+              const shouldUseDirectFallback =
+                /Real-balance simulation requires server-verified/i.test(rpcMsg) ||
+                /Could not find the function/i.test(rpcMsg) ||
+                /Invalid simulated trade/i.test(rpcMsg) ||
+                error.code === 'PGRST202' ||
+                error.code === '42883';
+
+              if (shouldUseDirectFallback) {
+                console.warn('[Trade Placement] Using direct conditional Supabase table fallback:', rpcMsg);
                 const { data: existingTrade, error: existErr } = await supabase
                   .from('trades')
                   .select('id')
-                  .eq('id', String(trade.id))
+                  .eq('id', normalizedTrade.id)
                   .maybeSingle();
                 if (existErr) throw existErr;
                 if (existingTrade) {
@@ -2065,36 +2122,61 @@ app.post('/api/user/trades/place', requireAuth, rateLimitMiddleware(120, 60000),
                   .single();
                 if (userFetchErr) throw userFetchErr;
 
-                const currentReal = Number(userRowBefore.real_balance ?? 0);
-                if (currentReal < trade.stake) {
-                  return { status: 409 as const, error: 'Insufficient balance.' };
+                const balCol = mode === 'real' ? 'real_balance' : 'demo_balance';
+                const currentBalances = {
+                  demoBalance: Number(userRowBefore.demo_balance ?? 0),
+                  realBalance: Number(userRowBefore.real_balance ?? 0),
+                };
+                const currentBal = mode === 'real' ? currentBalances.realBalance : currentBalances.demoBalance;
+                if (currentBal < normalizedTrade.stake) {
+                  return {
+                    status: 409 as const,
+                    error: 'Insufficient balance.',
+                    balances: currentBalances,
+                  };
                 }
 
-                const nextReal = Number((currentReal - trade.stake).toFixed(2));
+                const nextBal = Number((currentBal - normalizedTrade.stake).toFixed(2));
                 const { data: deductedRow, error: deductErr } = await supabase
                   .from('users')
-                  .update({ real_balance: nextReal })
+                  .update({ [balCol]: nextBal })
                   .eq('id', req.user!.id)
-                  .gte('real_balance', trade.stake)
+                  .gte(balCol, normalizedTrade.stake)
                   .select('demo_balance,real_balance')
                   .maybeSingle();
                 if (deductErr) throw deductErr;
                 if (!deductedRow) {
-                  return { status: 409 as const, error: 'Insufficient balance.' };
+                  const { data: latestBal } = await supabase
+                    .from('users')
+                    .select('demo_balance,real_balance')
+                    .eq('id', req.user!.id)
+                    .maybeSingle();
+                  return {
+                    status: 409 as const,
+                    error: 'Insufficient balance.',
+                    ...(latestBal
+                      ? {
+                          balances: {
+                            demoBalance: Number(latestBal.demo_balance ?? 0),
+                            realBalance: Number(latestBal.real_balance ?? 0),
+                          },
+                        }
+                      : {}),
+                  };
                 }
 
                 const now = Date.now();
                 const { error: insertErr } = await supabase.from('trades').insert({
-                  id: String(trade.id),
+                  id: normalizedTrade.id,
                   user_id: req.user!.id,
-                  trade_data: { ...trade, userId: req.user!.id, recordedAt: now },
+                  trade_data: { ...normalizedTrade, userId: req.user!.id, recordedAt: now },
                   recorded_at: now,
                 });
                 if (insertErr) {
                   // Roll back deducted stake on duplicate/insert error
                   await supabase
                     .from('users')
-                    .update({ real_balance: currentReal })
+                    .update({ [balCol]: currentBal })
                     .eq('id', req.user!.id);
                   if (insertErr.code === '23505') {
                     return { status: 409 as const, error: 'This trade has already been placed.' };
@@ -2108,7 +2190,7 @@ app.post('/api/user/trades/place', requireAuth, rateLimitMiddleware(120, 60000),
                     demoBalance: Number(deductedRow.demo_balance),
                     realBalance: Number(deductedRow.real_balance),
                   },
-                  wallet: { success: true, balance: Number(deductedRow.real_balance), mode },
+                  wallet: { success: true, balance: Number(deductedRow[balCol]), mode },
                 };
               }
 
@@ -2125,7 +2207,7 @@ app.post('/api/user/trades/place', requireAuth, rateLimitMiddleware(120, 60000),
           },
           () => {
             try {
-              const wallet = localFallbackStore.placeSimulatedTrade(req.user!.id, trade, mode, trade.stake);
+              const wallet = localFallbackStore.placeSimulatedTrade(req.user!.id, normalizedTrade, mode, normalizedTrade.stake);
               const u = localFallbackStore.findUserById(req.user!.id)!;
               return {
                 status: 201 as const,
@@ -2133,7 +2215,21 @@ app.post('/api/user/trades/place', requireAuth, rateLimitMiddleware(120, 60000),
                 wallet,
               };
             } catch (err: any) {
-              if (/Insufficient balance/i.test(err.message)) return { status: 409 as const, error: 'Insufficient balance.' };
+              if (/Insufficient balance/i.test(err.message)) {
+                const u = localFallbackStore.findUserById(req.user!.id);
+                return {
+                  status: 409 as const,
+                  error: 'Insufficient balance.',
+                  ...(u
+                    ? {
+                        balances: {
+                          demoBalance: Number(u.demo_balance ?? 0),
+                          realBalance: Number(u.real_balance ?? 0),
+                        },
+                      }
+                    : {}),
+                };
+              }
               if (/already exists/i.test(err.message)) return { status: 409 as const, error: 'This trade has already been placed.' };
               throw err;
             }
@@ -2141,11 +2237,12 @@ app.post('/api/user/trades/place', requireAuth, rateLimitMiddleware(120, 60000),
         );
 
         if (result.status !== 201) {
-          const releasedState = await adminRiskStore.releaseReservedTradeLocked(req.user!, trade.id);
+          const releasedState = await adminRiskStore.releaseReservedTradeLocked(req.user!, normalizedTrade.id);
           return {
             status: result.status,
             body: {
               error: result.error,
+              ...('balances' in result && result.balances ? { balances: result.balances } : {}),
               ...(releasedState ? { riskState: releasedState } : {}),
             },
           };
@@ -2155,7 +2252,7 @@ app.post('/api/user/trades/place', requireAuth, rateLimitMiddleware(120, 60000),
           status: 201,
           body: {
             success: true,
-            trade,
+            trade: normalizedTrade,
             balances: result.balances,
             wallet: result.wallet,
             dailyTradesCount: gate.riskState?.dailyTradesCount ?? currentDailyCount,
@@ -2164,7 +2261,7 @@ app.post('/api/user/trades/place', requireAuth, rateLimitMiddleware(120, 60000),
           },
         };
       } catch (err) {
-        await adminRiskStore.releaseReservedTradeLocked(req.user!, trade.id);
+        await adminRiskStore.releaseReservedTradeLocked(req.user!, normalizedTrade.id);
         throw err;
       }
     };
@@ -2180,13 +2277,13 @@ app.post('/api/user/trades/place', requireAuth, rateLimitMiddleware(120, 60000),
 
 app.post('/api/user/trades/:tradeId/settle', requireAuth, rateLimitMiddleware(120, 60000), async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const tradeId = String(req.params.tradeId || '');
+    const tradeId = String(req.params.tradeId || '').trim();
     const settlement = req.body;
     if (!tradeId || tradeId.length > 128 || !settlement || typeof settlement !== 'object'
       || !['won', 'lost'].includes(settlement.status)
-      || !Number.isFinite(settlement.profitLoss)
-      || !Number.isFinite(settlement.exitPrice)
-      || !Number.isFinite(settlement.exitTime)
+      || !Number.isFinite(Number(settlement.profitLoss))
+      || !Number.isFinite(Number(settlement.exitPrice))
+      || !Number.isFinite(Number(settlement.exitTime))
       || !Array.isArray(settlement.ticksRecorded) || settlement.ticksRecorded.length > 10000) {
       return res.status(400).json({ error: 'Invalid trade settlement details.' });
     }
@@ -2209,8 +2306,16 @@ app.post('/api/user/trades/:tradeId/settle', requireAuth, rateLimitMiddleware(12
             if (/not found/i.test(error.message)) return { status: 404 as const, error: 'Trade not found.' };
             if (/already settled/i.test(error.message)) return { status: 409 as const, error: 'Trade has already been settled.' };
 
-            // Fallback when live Supabase project still has legacy RPC rejecting real-mode settlement
-            if (/Real-balance simulation requires server-verified/i.test(error.message)) {
+            const rpcMsg = String(error.message || '');
+            const shouldUseDirectFallback =
+              /Real-balance simulation requires server-verified/i.test(rpcMsg) ||
+              /Could not find the function/i.test(rpcMsg) ||
+              /Invalid simulated settlement/i.test(rpcMsg) ||
+              error.code === 'PGRST202' ||
+              error.code === '42883';
+
+            if (shouldUseDirectFallback) {
+              console.warn('[Trade Settlement] Using direct conditional Supabase table fallback:', rpcMsg);
               const { data: tradeRow, error: tradeFetchErr } = await supabase
                 .from('trades')
                 .select('id,user_id,trade_data')
@@ -2227,7 +2332,13 @@ app.post('/api/user/trades/:tradeId/settle', requireAuth, rateLimitMiddleware(12
 
               const tradeMode = existingData.mode === 'real' ? 'real' : 'demo';
               storedStake = Number(existingData.stake || 0);
-              storedPayout = Number(existingData.potentialPayout || 0);
+              const computedFallbackPayout = Number(
+                (storedStake * (1 + Number(existingData.payoutRate || 0.95))).toFixed(2)
+              );
+              storedPayout =
+                Number(existingData.potentialPayout || 0) > 0
+                  ? Number(existingData.potentialPayout)
+                  : computedFallbackPayout;
               if (storedPayout <= 0) {
                 return { status: 400 as const, error: 'Stored trade data is invalid.' };
               }

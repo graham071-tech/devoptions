@@ -155,6 +155,7 @@ export const TradeWorkspace: React.FC<TradeWorkspaceProps> = ({
     new Set(restoredBotSession?.processedTradeIds || [])
   );
   const placementInProgressRef = useRef<boolean>(false);
+  const [isPlacingTrade, setIsPlacingTrade] = useState<boolean>(false);
   const botCooldownUntilRef = useRef<number>(0);
   const [adminRiskState, setAdminRiskState] = useState<AdminRiskState | null>(() =>
     authClient.getLastRiskState()
@@ -204,7 +205,12 @@ export const TradeWorkspace: React.FC<TradeWorkspaceProps> = ({
   // Submit trade order cleanly (respects validation & server atomic persistence when signed in)
   const submitTrade = async (trade: Trade): Promise<boolean> => {
     if (placementInProgressRef.current) return false;
+    if (!Number.isFinite(trade.entryPrice) || trade.entryPrice <= 0) {
+      showToast('error', 'Market Quote Unavailable', 'Waiting for live price quote before opening position.');
+      return false;
+    }
     placementInProgressRef.current = true;
+    setIsPlacingTrade(true);
     try {
       const currentProfile = profileRef.current;
       if (authClient.isAuthenticated()) {
@@ -250,6 +256,7 @@ export const TradeWorkspace: React.FC<TradeWorkspaceProps> = ({
       return false;
     } finally {
       placementInProgressRef.current = false;
+      setIsPlacingTrade(false);
     }
   };
 
@@ -257,6 +264,10 @@ export const TradeWorkspace: React.FC<TradeWorkspaceProps> = ({
   const evaluateAndExecuteBot = (cfg: BotConfig, prices: number[]) => {
     if (botStatusRef.current !== 'running') return;
     if (placementInProgressRef.current || activeTradesRef.current.length > 0) return;
+    if (authClient.isAuthenticated() && authClient.hasPendingSettlements()) {
+      setBotPhase('ANALYZING');
+      return;
+    }
     if (Date.now() < botCooldownUntilRef.current) {
       setBotPhase('ANALYZING');
       return;
@@ -345,16 +356,20 @@ export const TradeWorkspace: React.FC<TradeWorkspaceProps> = ({
 
     // 4. Signal confirmed -> execute order anchored to continuous market quote
     const latestPrice = prices[prices.length - 1];
+    if (!Number.isFinite(latestPrice) || latestPrice <= 0) {
+      setBotPhase('ANALYZING');
+      return;
+    }
+    const cleanStake = Number(Number(cfg.stake).toFixed(2));
     const payoutRate = market.payoutRate || 0.95;
-    const potentialProfit = Number((cfg.stake * payoutRate).toFixed(2));
-    const potentialPayout = Number((cfg.stake + potentialProfit).toFixed(2));
-    const entryTime = Math.max(Date.now(), latestTickEpochRef.current || 0);
+    const potentialPayout = Number((cleanStake * (1 + payoutRate)).toFixed(2));
+    const entryTime = latestTickEpochRef.current > 0 ? latestTickEpochRef.current : Date.now();
 
     const newTrade: Trade = {
       id: `bot_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
       symbol: market.symbol,
       contractType: cfg.contractType,
-      stake: cfg.stake,
+      stake: cleanStake,
       payoutRate,
       potentialPayout,
       entryTime,
@@ -643,7 +658,14 @@ export const TradeWorkspace: React.FC<TradeWorkspaceProps> = ({
 
   // Manual trade placement using exact ticket stake & duration
   const handleManualTrade = (type: ContractType, stakeOverride?: number, durationOverride?: number) => {
-    const stake = stakeOverride ?? 5;
+    if (placementInProgressRef.current) return;
+    const rawStake = Number(stakeOverride ?? 5);
+    const stake = Number.isFinite(rawStake) ? Number(rawStake.toFixed(2)) : 0;
+    if (stake <= 0) {
+      showToast('error', 'Invalid Stake', 'Please enter a valid positive stake amount.');
+      return;
+    }
+
     const durationTicks = durationOverride ?? 5;
     const availableBalance =
       tradingMode === 'demo' ? profile.demoBalance : profile.realBalance;
@@ -661,7 +683,17 @@ export const TradeWorkspace: React.FC<TradeWorkspaceProps> = ({
       showToast(
         'error',
         'Insufficient Balance',
-        `Your balance ($${availableBalance.toFixed(2)}) cannot cover $${stake}.`
+        `Your balance ($${availableBalance.toFixed(2)}) cannot cover $${stake.toFixed(2)}.`
+      );
+      return;
+    }
+
+    const entryPrice = currentQuote > 0 ? currentQuote : derivWsService.getCurrentQuote();
+    if (!Number.isFinite(entryPrice) || entryPrice <= 0) {
+      showToast(
+        'error',
+        'Feed Loading',
+        'Waiting for the latest market quote before placing your trade.'
       );
       return;
     }
@@ -673,11 +705,8 @@ export const TradeWorkspace: React.FC<TradeWorkspaceProps> = ({
     }
 
     const payoutRate = selectedMarket.payoutRate || 0.95;
-    const potentialProfit = Number((stake * payoutRate).toFixed(2));
-    const potentialPayout = Number((stake + potentialProfit).toFixed(2));
-
-    const entryPrice = currentQuote > 0 ? currentQuote : derivWsService.getCurrentQuote();
-    const entryTime = Math.max(Date.now(), latestTickEpochRef.current || 0);
+    const potentialPayout = Number((stake * (1 + payoutRate)).toFixed(2));
+    const entryTime = latestTickEpochRef.current > 0 ? latestTickEpochRef.current : Date.now();
 
     const newTrade: Trade = {
       id: `man_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
@@ -871,6 +900,7 @@ export const TradeWorkspace: React.FC<TradeWorkspaceProps> = ({
               onScanAndTradeForMe={() => handleOpenAIScanner('trade_for_me')}
               isScanning={false}
               activeTradesCount={activeTrades.length}
+              isPlacingTrade={isPlacingTrade}
               onManualTrade={handleManualTrade}
               adminRiskState={adminRiskState}
               externalBotConfig={botConfig}

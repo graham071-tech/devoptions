@@ -124,6 +124,37 @@ function resolveRiskFilePath(): string {
 
 const RISK_STATE_FILE = resolveRiskFilePath();
 const MAX_PROCESSED_IDS = 500;
+export const RESERVATION_STALE_MS = 10 * 60 * 1000;
+
+function sanitizeActiveReservations(
+  rawReservations: unknown,
+  processedSettlementIds: string[],
+  now = Date.now()
+): { cleaned: Record<string, ActiveRiskReservation>; changed: boolean } {
+  const cleaned: Record<string, ActiveRiskReservation> = {};
+  let changed = false;
+  if (!rawReservations || typeof rawReservations !== 'object' || Array.isArray(rawReservations)) {
+    return { cleaned, changed: Boolean(rawReservations) };
+  }
+  const processedSet = new Set(processedSettlementIds);
+  for (const [tradeId, entry] of Object.entries(rawReservations as Record<string, any>)) {
+    const stake = Number(entry?.stake);
+    const reservedAt = Number(entry?.reservedAt || 0);
+    const isAlreadySettled = processedSet.has(tradeId);
+    const isStale = reservedAt > 0 && now - reservedAt > RESERVATION_STALE_MS;
+    if (!entry || !Number.isFinite(stake) || stake <= 0 || isAlreadySettled || isStale) {
+      changed = true;
+      continue;
+    }
+    cleaned[tradeId] = {
+      stake: Number(stake.toFixed(2)),
+      mode: entry.mode === 'real' ? 'real' : 'demo',
+      isBot: Boolean(entry.isBot),
+      reservedAt: reservedAt > 0 ? reservedAt : now,
+    };
+  }
+  return { cleaned, changed };
+}
 
 export function isProtectedAdminUser(user?: { role?: string; email?: string } | null): boolean {
   if (!user || user.role !== 'admin' || !user.email) return false;
@@ -188,10 +219,14 @@ function toPublicRiskState(state: AdminRiskState): PublicAdminRiskState {
 function recomputeDerivedFields(raw: Partial<AdminRiskState>, fallbackEmail = ''): AdminRiskState {
   const now = Date.now();
   const today = getUtcDateString(now);
-  const activeTradeStakes =
-    raw.activeTradeStakes && typeof raw.activeTradeStakes === 'object'
-      ? raw.activeTradeStakes
-      : {};
+  const processedList = Array.isArray(raw.processedSettlementIds)
+    ? raw.processedSettlementIds.slice(-MAX_PROCESSED_IDS)
+    : [];
+  const { cleaned: activeTradeStakes } = sanitizeActiveReservations(
+    raw.activeTradeStakes,
+    processedList,
+    now
+  );
   const reservations = Object.values(activeTradeStakes);
   const activeOpenStake = Number(
     reservations.reduce((sum, item) => sum + Number(item?.stake || 0), 0).toFixed(2)
@@ -256,9 +291,7 @@ function recomputeDerivedFields(raw: Partial<AdminRiskState>, fallbackEmail = ''
     periodResetCount: Math.max(0, Math.floor(Number(raw.periodResetCount || 0))),
     riskDefaultsVersion: 2,
     revision: Math.max(0, Math.floor(Number(raw.revision || 0))),
-    processedSettlementIds: Array.isArray(raw.processedSettlementIds)
-      ? raw.processedSettlementIds.slice(-MAX_PROCESSED_IDS)
-      : [],
+    processedSettlementIds: processedList,
     activeTradeStakes,
     updatedAt: Number(raw.updatedAt || now),
   };
@@ -402,11 +435,21 @@ class AdminRiskStore {
       );
       this.states.set(user.id, current);
       this.saveToDiskSync();
-    } else if (syncDailyTradeWindow(current)) {
-      const normalized = recomputeDerivedFields(current, user.email);
-      this.states.set(user.id, normalized);
-      this.saveToDiskSync();
-      current = normalized;
+    } else {
+      const dailyChanged = syncDailyTradeWindow(current);
+      const pruned = sanitizeActiveReservations(
+        current.activeTradeStakes,
+        current.processedSettlementIds
+      );
+      if (pruned.changed) {
+        current.activeTradeStakes = pruned.cleaned;
+      }
+      if (dailyChanged || pruned.changed) {
+        const normalized = recomputeDerivedFields(current, user.email);
+        this.states.set(user.id, normalized);
+        this.saveToDiskSync();
+        current = normalized;
+      }
     }
     return current;
   }
@@ -564,6 +607,14 @@ class AdminRiskStore {
 
     return this.withUserLock(user.id, async () => {
       const state = await this.ensureRemoteLoaded(user);
+      const pruned = sanitizeActiveReservations(
+        state.activeTradeStakes,
+        state.processedSettlementIds
+      );
+      if (pruned.changed) {
+        state.activeTradeStakes = pruned.cleaned;
+        await this.persistState(state);
+      }
       if (Object.keys(state.activeTradeStakes).length > 0) {
         throw new RiskSessionError(
           409,

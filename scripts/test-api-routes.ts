@@ -2104,6 +2104,181 @@ async function runTests() {
     }
     console.log('✓ Admin Console Admin Guard relocation & editable guard parameters verified!');
 
+    // Test 21: Smooth Trade Placement (Decimal Stake Rounding, 409 Balance Sync, Stale Reservation Pruning)
+    console.log('\n[Test 21] Testing smooth trade placement, decimal stake rounding & stale reservation pruning...');
+    const t21Suffix = `${Date.now()}`.slice(-6);
+    const t21AdminId = `adm_smooth_${t21Suffix}`;
+    const t21AdminEmail = `francisgraham_smooth_${t21Suffix}@example.com`;
+    const t21Pass = 'SmoothTrade2026!';
+    const t21Salt = crypto.randomBytes(16).toString('hex');
+    const t21Hash = crypto.scryptSync(t21Pass, t21Salt, 64).toString('hex');
+
+    localFallbackStore.insertUser({
+      id: t21AdminId,
+      email: t21AdminEmail,
+      phone: `+254777${t21Suffix}`,
+      password_hash: t21Hash,
+      salt: t21Salt,
+      role: 'admin',
+      email_verified: true,
+      phone_verified: true,
+      demo_balance: 500,
+      real_balance: 5,
+      full_name: 'Smooth Trade Admin',
+      country: 'Kenya',
+      sound_enabled: true,
+      theme: 'dark',
+      created_at: Date.now(),
+    });
+
+    try {
+      const t21Login = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identifier: t21AdminEmail, password: t21Pass }),
+      });
+      assert.strictEqual(t21Login.status, 200);
+      const t21Token = (await t21Login.json()).token;
+      const t21Headers = {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${t21Token}`,
+        'X-Forwarded-For': '203.0.113.77',
+      };
+
+      // 21A: All tricky fractional stakes (including legacy 1-cent payout rounding drift) place & settle smoothly
+      const fractionalStakes = [0.75, 1.1, 2.25, 3.5, 5.25, 6.5, 7.75];
+      for (const st of fractionalStakes) {
+        const legacyProfit = Number((st * 0.95).toFixed(2));
+        const legacyPayout = Number((st + legacyProfit).toFixed(2));
+        const expectedPayout = Number((st * 1.95).toFixed(2));
+        const tid = `t21_frac_${st.toString().replace('.', '_')}_${t21Suffix}`;
+
+        const pr = await fetch(`${baseUrl}/api/user/trades/place`, {
+          method: 'POST',
+          headers: t21Headers,
+          body: JSON.stringify({
+            trade: {
+              id: tid,
+              symbol: 'R_100',
+              contractType: 'CALL',
+              stake: st,
+              payoutRate: 0.95,
+              potentialPayout: legacyPayout,
+              entryTime: Date.now(),
+              entryPrice: 1520.42,
+              status: 'active',
+              profitLoss: 0,
+              mode: 'demo',
+              durationTicks: 1,
+              remainingTicks: 1,
+              ticksRecorded: [1520.42],
+            },
+            mode: 'demo',
+          }),
+        });
+        assert.strictEqual(pr.status, 201, `Fractional stake $${st} (legacy payout ${legacyPayout}) must place with 201`);
+        const prJson = await pr.json();
+        assert.strictEqual(prJson.trade.potentialPayout, expectedPayout, 'Server must normalize potentialPayout to authoritative 2-decimal product');
+
+        const sr = await fetch(`${baseUrl}/api/user/trades/${encodeURIComponent(tid)}/settle`, {
+          method: 'POST',
+          headers: t21Headers,
+          body: JSON.stringify({
+            status: 'won',
+            stake: st,
+            profitLoss: Number((expectedPayout - st).toFixed(2)),
+            exitPrice: 1522.1,
+            exitTime: Date.now(),
+            ticksRecorded: [1520.42, 1522.1],
+          }),
+        });
+        assert.strictEqual(sr.status, 200, `Fractional stake $${st} must settle cleanly`);
+      }
+
+      // 21B: Insufficient balance returns authoritative balances in 409 response for immediate UI resync
+      const lowBalRes = await fetch(`${baseUrl}/api/user/trades/place`, {
+        method: 'POST',
+        headers: t21Headers,
+        body: JSON.stringify({
+          trade: {
+            id: `t21_lowbal_${t21Suffix}`,
+            symbol: 'R_100',
+            contractType: 'CALL',
+            stake: 25,
+            payoutRate: 0.95,
+            potentialPayout: Number((25 * 1.95).toFixed(2)),
+            entryTime: Date.now(),
+            entryPrice: 1520.42,
+            status: 'active',
+            profitLoss: 0,
+            mode: 'real',
+            durationTicks: 1,
+            remainingTicks: 1,
+            ticksRecorded: [1520.42],
+          },
+          mode: 'real',
+        }),
+      });
+      assert.strictEqual(lowBalRes.status, 409, 'Exceeding real balance must return 409');
+      const lowBalJson = await lowBalRes.json();
+      assert.ok(lowBalJson.balances && typeof lowBalJson.balances.realBalance === 'number', '409 response must return current balances');
+      assert.strictEqual(lowBalJson.balances.realBalance, 5);
+
+      // 21C: Stale orphaned activeTradeStakes (> 10 min old) auto-prune instead of permanently locking admin
+      const riskPath = path.resolve(process.cwd(), 'data', 'admin-risk.json');
+      const rawDisk = JSON.parse(fs.readFileSync(riskPath, 'utf-8'));
+      const staleTime = Date.now() - 15 * 60 * 1000;
+      rawDisk.states[t21AdminId].activeTradeStakes = {
+        [`orphan_1_${t21Suffix}`]: { stake: 5, mode: 'demo', isBot: true, reservedAt: staleTime },
+        [`orphan_2_${t21Suffix}`]: { stake: 5, mode: 'demo', isBot: true, reservedAt: staleTime },
+        [`orphan_3_${t21Suffix}`]: { stake: 5, mode: 'demo', isBot: true, reservedAt: staleTime },
+      };
+      fs.writeFileSync(riskPath, JSON.stringify(rawDisk, null, 2));
+      adminRiskStore.reloadFromDiskForTests();
+
+      const afterPruneRes = await fetch(`${baseUrl}/api/user/trades/place`, {
+        method: 'POST',
+        headers: t21Headers,
+        body: JSON.stringify({
+          trade: {
+            id: `t21_after_prune_${t21Suffix}`,
+            symbol: 'R_100',
+            contractType: 'PUT',
+            stake: 5,
+            payoutRate: 0.95,
+            potentialPayout: 9.75,
+            entryTime: Date.now(),
+            entryPrice: 1519.0,
+            status: 'active',
+            profitLoss: 0,
+            mode: 'demo',
+            durationTicks: 1,
+            remainingTicks: 1,
+            ticksRecorded: [1519.0],
+          },
+          mode: 'demo',
+        }),
+      });
+      assert.strictEqual(afterPruneRes.status, 201, 'Stale orphaned reservations must auto-prune and allow new trades');
+      const afterPruneJson = await afterPruneRes.json();
+      assert.strictEqual(afterPruneJson.riskState.activeOpenStake, 5, 'Only the fresh trade reservation should remain active');
+    } finally {
+      localFallbackStore.deleteUser(t21AdminId);
+      const riskPath = path.resolve(process.cwd(), 'data', 'admin-risk.json');
+      if (fs.existsSync(riskPath)) {
+        try {
+          const raw = JSON.parse(fs.readFileSync(riskPath, 'utf-8'));
+          if (raw?.states?.[t21AdminId]) {
+            delete raw.states[t21AdminId];
+            fs.writeFileSync(riskPath, JSON.stringify(raw, null, 2));
+          }
+        } catch {
+          // ignore cleanup failure
+        }
+      }
+    }
+    console.log('✓ Smooth trade placement, decimal rounding normalization, 409 balance sync & stale reservation pruning verified!');
+
     console.log('\n========================================');
     console.log('All API, Auth, Risk Protection & UI tests PASSED!');
     console.log('========================================\n');

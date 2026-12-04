@@ -299,6 +299,7 @@ export class AuthClient {
   private refreshInFlight: Promise<AuthUser | null> | null = null;
   private fetchMeInFlight: Promise<AuthUser | null> | null = null;
   private refreshTimer: ReturnType<typeof setTimeout> | null = null;
+  private pendingSettlements: Set<Promise<unknown>> = new Set();
 
   constructor() {
     this.token = safeStorageGet(TOKEN_KEY);
@@ -1301,8 +1302,20 @@ export class AuthClient {
     return (data.riskState as AdminRiskState | null) ?? null;
   }
 
+  public hasPendingSettlements(): boolean {
+    return this.pendingSettlements.size > 0;
+  }
+
+  public async waitForPendingSettlements(): Promise<void> {
+    while (this.pendingSettlements.size > 0) {
+      const batch = Array.from(this.pendingSettlements);
+      await Promise.all(batch.map((p) => p.catch(() => undefined)));
+    }
+  }
+
   public async placeTrade(trade: any, mode: 'demo' | 'real'): Promise<{ demoBalance: number; realBalance: number }> {
     if (!this.isAuthenticated()) throw new Error('Authentication required');
+    await this.waitForPendingSettlements();
     const res = await this.authorizedFetch(
       '/api/user/trades/place',
       { method: 'POST', body: JSON.stringify({ trade, mode }) },
@@ -1312,29 +1325,56 @@ export class AuthClient {
     if (data.riskState !== undefined) {
       this.setRiskState(data.riskState as AdminRiskState | null);
     }
-    if (!res.ok) throw new Error(data.error || 'Could not place trade');
     if (this.currentUser && data.balances) {
       this.updateCachedUser({ ...this.currentUser, ...data.balances }, 'trade_placed_balance_sync');
     }
+    if (!res.ok) throw new Error(data.error || 'Could not place trade');
     return data.balances;
   }
 
   public async settleTrade(trade: any): Promise<{ demoBalance: number; realBalance: number }> {
     if (!this.isAuthenticated()) throw new Error('Authentication required');
-    const res = await this.authorizedFetch(
-      `/api/user/trades/${encodeURIComponent(trade.id)}/settle`,
-      { method: 'POST', body: JSON.stringify(trade) },
-      { 'Content-Type': 'application/json' }
-    );
-    const data = await this.readResponse(res);
-    if (data.riskState !== undefined) {
-      this.setRiskState(data.riskState as AdminRiskState | null);
+    const runSettlement = async (): Promise<{ demoBalance: number; realBalance: number }> => {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const res = await this.authorizedFetch(
+            `/api/user/trades/${encodeURIComponent(trade.id)}/settle`,
+            { method: 'POST', body: JSON.stringify(trade) },
+            { 'Content-Type': 'application/json' }
+          );
+          const data = await this.readResponse(res);
+          if (data.riskState !== undefined) {
+            this.setRiskState(data.riskState as AdminRiskState | null);
+          }
+          if (this.currentUser && data.balances) {
+            this.updateCachedUser({ ...this.currentUser, ...data.balances }, 'trade_settled_balance_sync');
+          }
+          if (!res.ok) {
+            if (res.status >= 500 && attempt === 0) {
+              await new Promise((r) => setTimeout(r, 350));
+              continue;
+            }
+            throw new Error(data.error || 'Could not settle trade');
+          }
+          return data.balances;
+        } catch (err) {
+          if (attempt === 0 && !(err instanceof Error && /already settled|not found|invalid/i.test(err.message))) {
+            await new Promise((r) => setTimeout(r, 350));
+            continue;
+          }
+          throw err;
+        }
+      }
+      throw new Error('Could not settle trade');
+    };
+
+    const promise = runSettlement();
+    this.pendingSettlements.add(promise);
+    try {
+      return await promise;
+    } finally {
+      this.pendingSettlements.delete(promise);
     }
-    if (!res.ok) throw new Error(data.error || 'Could not settle trade');
-    if (this.currentUser && data.balances) {
-      this.updateCachedUser({ ...this.currentUser, ...data.balances }, 'trade_settled_balance_sync');
-    }
-    return data.balances;
   }
 
   public async saveTrade(trade: any): Promise<void> {

@@ -203,8 +203,7 @@ export const DemoTrading: React.FC<DemoTradingProps> = ({
       return;
     }
 
-    const potentialProfit = Number((stake * selectedMarket.payoutRate).toFixed(2));
-    const potentialPayout = Number((stake + potentialProfit).toFixed(2));
+    const potentialPayout = Number((stake * (1 + selectedMarket.payoutRate)).toFixed(2));
 
     const newTrade: Trade = {
       id: `tr_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
