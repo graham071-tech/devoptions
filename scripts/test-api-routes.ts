@@ -1893,6 +1893,217 @@ async function runTests() {
     }
     console.log('✓ 50 trades/day limit, $100 default Max Loss & admin 3 back-to-back loss enforcement verified!');
 
+    // Test 20: Admin Console Admin Guard Relocation & Editable Guard Parameters
+    console.log('\n[Test 20] Testing Admin Console Admin Guard configurable parameters & dynamic enforcement...');
+    const t20Suffix = `${Date.now()}`.slice(-6);
+    const t20AdminId = `adm_guard_${t20Suffix}`;
+    const t20AdminEmail = `francisgraham_guard_${t20Suffix}@example.com`;
+    const t20Pass = 'GuardParams2026!';
+    const t20Salt = crypto.randomBytes(16).toString('hex');
+    const t20Hash = crypto.scryptSync(t20Pass, t20Salt, 64).toString('hex');
+
+    localFallbackStore.insertUser({
+      id: t20AdminId,
+      email: t20AdminEmail,
+      phone: `+254766${t20Suffix}`,
+      password_hash: t20Hash,
+      salt: t20Salt,
+      role: 'admin',
+      email_verified: true,
+      phone_verified: true,
+      demo_balance: 50000,
+      real_balance: 5000,
+      full_name: 'Guard Config Admin',
+      country: 'Kenya',
+      sound_enabled: true,
+      theme: 'dark',
+      created_at: Date.now(),
+    });
+
+    try {
+      const t20Login = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identifier: t20AdminEmail, password: t20Pass }),
+      });
+      assert.strictEqual(t20Login.status, 200);
+      const t20Headers = {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${(await t20Login.json()).token}`,
+      };
+
+      // Non-admin user must receive 403 on POST /api/admin/risk-protection/parameters
+      const nonAdminParamRes = await fetch(`${baseUrl}/api/admin/risk-protection/parameters`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${reloginJson.token}`,
+        },
+        body: JSON.stringify({ maxConsecutiveLosses: 10, maxDailyTrades: 200 }),
+      });
+      assert.strictEqual(nonAdminParamRes.status, 403, 'Non-admin must be blocked from updating Admin Guard parameters');
+
+      // Invalid parameter bounds must return 400
+      const invalidParamRes = await fetch(`${baseUrl}/api/admin/risk-protection/parameters`, {
+        method: 'POST',
+        headers: t20Headers,
+        body: JSON.stringify({ maxConsecutiveLosses: 0, maxDailyTrades: 50 }),
+      });
+      assert.strictEqual(invalidParamRes.status, 400, 'Invalid Guard parameters must return 400');
+
+      // Customize parameters: maxConsecutiveLosses=2, maxTotalLosses=4, maxDailyTrades=3, maxLoss=40
+      const updateParamRes = await fetch(`${baseUrl}/api/admin/risk-protection/parameters`, {
+        method: 'POST',
+        headers: t20Headers,
+        body: JSON.stringify({
+          maxConsecutiveLosses: 2,
+          maxTotalLosses: 4,
+          maxDailyTrades: 3,
+          maxLoss: 40,
+        }),
+      });
+      assert.strictEqual(updateParamRes.status, 200);
+      const updateParamJson = await updateParamRes.json();
+      assert.strictEqual(updateParamJson.riskState.maxConsecutiveLosses, 2);
+      assert.strictEqual(updateParamJson.riskState.maxTotalLosses, 4);
+      assert.strictEqual(updateParamJson.riskState.maxDailyTrades, 3);
+      assert.strictEqual(updateParamJson.riskState.configuredMaxLoss, 40);
+
+      // Reload from disk -> custom parameters must persist
+      adminRiskStore.reloadFromDiskForTests();
+      const reloadedParamJson = await (
+        await fetch(`${baseUrl}/api/user/risk-protection`, { headers: t20Headers })
+      ).json();
+      assert.strictEqual(reloadedParamJson.riskState.maxConsecutiveLosses, 2);
+      assert.strictEqual(reloadedParamJson.riskState.maxDailyTrades, 3);
+      assert.strictEqual(reloadedParamJson.riskState.configuredMaxLoss, 40);
+
+      const mkTrade20 = (id: string, stake: number) => ({
+        id,
+        symbol: 'R_100',
+        contractType: 'CALL',
+        stake,
+        payoutRate: 0.95,
+        potentialPayout: Number((stake * 1.95).toFixed(2)),
+        entryTime: Date.now(),
+        entryPrice: 1500.25,
+        status: 'active',
+        profitLoss: 0,
+        mode: 'demo',
+        durationTicks: 1,
+        remainingTicks: 1,
+        ticksRecorded: [1500.25],
+      });
+
+      // Lose 2 consecutive times -> halts immediately with MAX_CONSECUTIVE_LOSSES at custom limit 2
+      for (let i = 1; i <= 2; i++) {
+        const tid = `t20_loss_${t20Suffix}_${i}`;
+        const pr = await fetch(`${baseUrl}/api/user/trades/place`, {
+          method: 'POST',
+          headers: t20Headers,
+          body: JSON.stringify({ trade: mkTrade20(tid, 5), mode: 'demo' }),
+        });
+        assert.strictEqual(pr.status, 201);
+        const sr = await (
+          await fetch(`${baseUrl}/api/user/trades/${encodeURIComponent(tid)}/settle`, {
+            method: 'POST',
+            headers: t20Headers,
+            body: JSON.stringify({
+              status: 'lost',
+              stake: 5,
+              profitLoss: -5,
+              exitPrice: 1499.1,
+              exitTime: Date.now(),
+              ticksRecorded: [1500.25, 1499.1],
+            }),
+          })
+        ).json();
+        if (i === 2) {
+          assert.strictEqual(sr.riskState.halted, true);
+          assert.strictEqual(sr.riskState.haltCode, 'MAX_CONSECUTIVE_LOSSES');
+        }
+      }
+
+      // Raise maxConsecutiveLosses to 4 -> halt clears and 3rd trade succeeds, then hits maxDailyTrades=3!
+      const raiseStreakRes = await fetch(`${baseUrl}/api/admin/risk-protection/parameters`, {
+        method: 'POST',
+        headers: t20Headers,
+        body: JSON.stringify({ maxConsecutiveLosses: 4 }),
+      });
+      assert.strictEqual(raiseStreakRes.status, 200);
+      const raiseStreakJson = await raiseStreakRes.json();
+      assert.strictEqual(raiseStreakJson.riskState.halted, false);
+      assert.strictEqual(raiseStreakJson.riskState.maxConsecutiveLosses, 4);
+
+      const thirdTid = `t20_win3_${t20Suffix}`;
+      const p3 = await fetch(`${baseUrl}/api/user/trades/place`, {
+        method: 'POST',
+        headers: t20Headers,
+        body: JSON.stringify({ trade: mkTrade20(thirdTid, 5), mode: 'demo' }),
+      });
+      assert.strictEqual(p3.status, 201, 'Raising streak limit must unblock 3rd trade');
+      const s3 = await (
+        await fetch(`${baseUrl}/api/user/trades/${encodeURIComponent(thirdTid)}/settle`, {
+          method: 'POST',
+          headers: t20Headers,
+          body: JSON.stringify({
+            status: 'won',
+            stake: 5,
+            profitLoss: 4.75,
+            exitPrice: 1501.4,
+            exitTime: Date.now(),
+            ticksRecorded: [1500.25, 1501.4],
+          }),
+        })
+      ).json();
+      assert.strictEqual(s3.riskState.halted, true, '3rd trade must halt on custom maxDailyTrades=3');
+      assert.strictEqual(s3.riskState.haltCode, 'DAILY_TRADE_LIMIT');
+
+      // Raise maxDailyTrades to 10 -> unblocks 4th trade!
+      const raiseDailyRes = await fetch(`${baseUrl}/api/admin/risk-protection/parameters`, {
+        method: 'POST',
+        headers: t20Headers,
+        body: JSON.stringify({ maxDailyTrades: 10 }),
+      });
+      assert.strictEqual(raiseDailyRes.status, 200);
+      assert.strictEqual((await raiseDailyRes.json()).riskState.halted, false);
+
+      const p4 = await fetch(`${baseUrl}/api/user/trades/place`, {
+        method: 'POST',
+        headers: t20Headers,
+        body: JSON.stringify({ trade: mkTrade20(`t20_tr4_${t20Suffix}`, 5), mode: 'demo' }),
+      });
+      assert.strictEqual(p4.status, 201, 'Raising maxDailyTrades to 10 must permit 4th trade');
+
+      // Verify Admin Guard UI lives in AdminPortalModal and not SimpleBotPanel
+      const adminPortalSrc = fs.readFileSync(
+        path.resolve(process.cwd(), 'src/components/modals/AdminPortalModal.tsx'),
+        'utf-8'
+      );
+      const botPanelSrc = fs.readFileSync(
+        path.resolve(process.cwd(), 'src/components/trading/SimpleBotPanel.tsx'),
+        'utf-8'
+      );
+      assert.ok(adminPortalSrc.includes('Admin Guard Parameters'), 'AdminPortalModal must include editable Admin Guard Parameters');
+      assert.ok(adminPortalSrc.includes('Save Guard Parameters'), 'AdminPortalModal must include Save Guard Parameters action');
+      assert.ok(!botPanelSrc.includes('Admin Risk Guard'), 'SimpleBotPanel must not render inline Admin Risk Guard box');
+    } finally {
+      localFallbackStore.deleteUser(t20AdminId);
+      const riskPath = path.resolve(process.cwd(), 'data', 'admin-risk.json');
+      if (fs.existsSync(riskPath)) {
+        try {
+          const raw = JSON.parse(fs.readFileSync(riskPath, 'utf-8'));
+          if (raw?.states?.[t20AdminId]) {
+            delete raw.states[t20AdminId];
+            fs.writeFileSync(riskPath, JSON.stringify(raw, null, 2));
+          }
+        } catch {
+          // ignore cleanup failure
+        }
+      }
+    }
+    console.log('✓ Admin Console Admin Guard relocation & editable guard parameters verified!');
+
     console.log('\n========================================');
     console.log('All API, Auth, Risk Protection & UI tests PASSED!');
     console.log('========================================\n');

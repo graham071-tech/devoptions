@@ -550,17 +550,6 @@ export const TradeWorkspace: React.FC<TradeWorkspaceProps> = ({
     setBotPhase('ANALYZING');
   }, [completedTrades]);
 
-  const handleResetRiskPeriod = async (maxLossOverride?: number) => {
-    const rs = await authClient.resetRiskControlPeriod(maxLossOverride);
-    if (rs) {
-      adminRiskRef.current = rs;
-      setAdminRiskState(rs);
-    }
-    setStopReason('');
-    setBotPhase('IDLE');
-    showToast('success', 'Risk Period Reset', 'Period loss counters cleared for protected administrator.');
-  };
-
   // Bot Controls
   const handleStartBot = async (cfg: BotConfig): Promise<boolean> => {
     const mode = tradingModeRef.current;
@@ -884,7 +873,6 @@ export const TradeWorkspace: React.FC<TradeWorkspaceProps> = ({
               activeTradesCount={activeTrades.length}
               onManualTrade={handleManualTrade}
               adminRiskState={adminRiskState}
-              onResetRiskPeriod={handleResetRiskPeriod}
               externalBotConfig={botConfig}
             />
 

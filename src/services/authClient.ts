@@ -1281,6 +1281,26 @@ export class AuthClient {
     return rs;
   }
 
+  public async updateAdminGuardParameters(params: {
+    maxConsecutiveLosses?: number;
+    maxTotalLosses?: number;
+    maxDailyTrades?: number;
+    maxLoss?: number;
+  }): Promise<AdminRiskState | null> {
+    if (!this.isAuthenticated()) throw new Error('Authentication required');
+    const res = await this.authorizedFetch(
+      '/api/admin/risk-protection/parameters',
+      { method: 'POST', body: JSON.stringify(params) },
+      { 'Content-Type': 'application/json' }
+    );
+    const data = await this.readResponse(res);
+    if (data.riskState !== undefined) {
+      this.setRiskState(data.riskState as AdminRiskState | null);
+    }
+    if (!res.ok) throw new Error(data.error || 'Could not update Admin Guard parameters');
+    return (data.riskState as AdminRiskState | null) ?? null;
+  }
+
   public async placeTrade(trade: any, mode: 'demo' | 'real'): Promise<{ demoBalance: number; realBalance: number }> {
     if (!this.isAuthenticated()) throw new Error('Authentication required');
     const res = await this.authorizedFetch(

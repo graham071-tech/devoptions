@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { ContractType, Market } from '../../types/trading';
 import { storage } from '../../services/storage';
 import { authClient, AdminRiskState } from '../../services/authClient';
@@ -7,8 +7,6 @@ import {
   Square,
   AlertTriangle,
   ShieldAlert,
-  ShieldCheck,
-  RotateCcw,
   Sliders,
   Info,
   OctagonAlert,
@@ -69,7 +67,6 @@ interface SimpleBotPanelProps {
   activeTradesCount: number;
   onManualTrade?: (type: ContractType, stake?: number, durationTicks?: number) => void;
   adminRiskState?: AdminRiskState | null;
-  onResetRiskPeriod?: (maxLoss?: number) => Promise<void>;
   externalBotConfig?: BotConfig | null;
 }
 
@@ -93,7 +90,6 @@ export const SimpleBotPanel: React.FC<SimpleBotPanelProps> = ({
   activeTradesCount,
   onManualTrade,
   adminRiskState,
-  onResetRiskPeriod,
   externalBotConfig,
 }) => {
   const [initialPrefs] = useState(() => storage.getBotPreferences());
@@ -106,12 +102,26 @@ export const SimpleBotPanel: React.FC<SimpleBotPanelProps> = ({
   const [durationTicks, setDurationTicks] = useState<number>(initialPrefs.durationTicks);
   const [validationError, setValidationError] = useState<string>('');
   const [isMarketDropdownOpen, setIsMarketDropdownOpen] = useState<boolean>(false);
-  const [confirmingPeriodReset, setConfirmingPeriodReset] = useState<boolean>(false);
-  const [resettingPeriod, setResettingPeriod] = useState<boolean>(false);
+  const prevAdminMaxLossRef = useRef<number | null>(null);
 
   useEffect(() => {
     setValidationError('');
   }, [tradingMode]);
+
+  const isRunning = botStatus === 'running' || botStatus === 'stopping';
+
+  useEffect(() => {
+    if (!adminRiskState?.enabled) return;
+    const nextAdminMaxLoss = adminRiskState.configuredMaxLoss;
+    if (
+      prevAdminMaxLossRef.current !== null &&
+      prevAdminMaxLossRef.current !== nextAdminMaxLoss &&
+      !isRunning
+    ) {
+      setMaxLoss(nextAdminMaxLoss);
+    }
+    prevAdminMaxLossRef.current = nextAdminMaxLoss;
+  }, [adminRiskState?.enabled, adminRiskState?.configuredMaxLoss, isRunning]);
 
   useEffect(() => {
     if (!externalBotConfig) return;
@@ -134,7 +144,6 @@ export const SimpleBotPanel: React.FC<SimpleBotPanelProps> = ({
     });
   }, [executionMode, stake, contractType, durationTicks, targetProfit, maxLoss]);
 
-  const isRunning = botStatus === 'running' || botStatus === 'stopping';
   const payoutRate = market.payoutRate || 0.95;
   const safeStake = Number.isFinite(stake) && stake > 0 ? stake : 0;
   const estimatedProfit = Number((safeStake * payoutRate).toFixed(2));
@@ -171,20 +180,6 @@ export const SimpleBotPanel: React.FC<SimpleBotPanelProps> = ({
       : !authClient.isAuthenticated() && storage.countLocalTradesToday() >= 50
   );
 
-  const handleConfirmPeriodReset = async () => {
-    if (!onResetRiskPeriod || resettingPeriod) return;
-    setResettingPeriod(true);
-    setValidationError('');
-    try {
-      await onResetRiskPeriod(maxLoss);
-      setConfirmingPeriodReset(false);
-    } catch (err) {
-      setValidationError(err instanceof Error ? err.message : 'Could not reset risk period.');
-    } finally {
-      setResettingPeriod(false);
-    }
-  };
-
   const handleStart = () => {
     setValidationError('');
 
@@ -193,19 +188,20 @@ export const SimpleBotPanel: React.FC<SimpleBotPanelProps> = ({
       return;
     }
     if (hasDailyTradeLimit) {
-      setValidationError('Daily maximum of 50 trades reached. Trading resumes tomorrow.');
+      const dailyLimit = adminRiskState?.maxDailyTrades || 50;
+      setValidationError(`Daily maximum of ${dailyLimit} trades reached. Trading resumes tomorrow.`);
       return;
     }
     if (adminRiskState?.enabled) {
       if (adminRiskState.totalLosses >= adminRiskState.maxTotalLosses || adminRiskState.haltCode === 'MAX_TOTAL_LOSSES') {
         setValidationError(
-          'Maximum 5 total losing trades reached for this risk-control period. Reset the risk period before restarting.'
+          `Maximum ${adminRiskState.maxTotalLosses} total losing trades reached for this risk-control period. Reset the risk period in Admin Console before restarting.`
         );
         return;
       }
       if (adminRiskState.cumulativeLoss >= adminRiskState.configuredMaxLoss || adminRiskState.haltCode === 'MAX_LOSS_REACHED') {
         setValidationError(
-          `Maximum loss threshold reached ($${adminRiskState.cumulativeLoss.toFixed(2)} / $${adminRiskState.configuredMaxLoss.toFixed(2)}). Reset the risk period before restarting.`
+          `Maximum loss threshold reached ($${adminRiskState.cumulativeLoss.toFixed(2)} / $${adminRiskState.configuredMaxLoss.toFixed(2)}). Reset the risk period in Admin Console before restarting.`
         );
         return;
       }
@@ -245,7 +241,8 @@ export const SimpleBotPanel: React.FC<SimpleBotPanelProps> = ({
   const handleManualClick = (type: ContractType) => {
     setValidationError('');
     if (hasDailyTradeLimit) {
-      setValidationError('Daily maximum of 50 trades reached. Trading resumes tomorrow.');
+      const dailyLimit = adminRiskState?.maxDailyTrades || 50;
+      setValidationError(`Daily maximum of ${dailyLimit} trades reached. Trading resumes tomorrow.`);
       return;
     }
     if (adminRiskState?.enabled) {
@@ -665,93 +662,6 @@ export const SimpleBotPanel: React.FC<SimpleBotPanelProps> = ({
           </span>
         </div>
       </div>
-
-      {/* Exclusive Admin Risk Guard Summary */}
-      {adminRiskState?.enabled && (
-        <div
-          className={`p-2 rounded-md border space-y-1.5 text-[10px] font-mono ${
-            adminRiskState.halted
-              ? 'bg-rose-950/30 border-rose-500/40 text-rose-200'
-              : 'bg-slate-950/90 border-cyan-500/25 text-slate-300'
-          }`}
-        >
-          <div className="flex items-center justify-between gap-2">
-            <span className="flex items-center gap-1 font-semibold uppercase tracking-wider text-cyan-300">
-              {adminRiskState.halted ? (
-                <ShieldAlert className="w-3 h-3 text-rose-400 shrink-0" />
-              ) : (
-                <ShieldCheck className="w-3 h-3 text-emerald-400 shrink-0" />
-              )}
-              <span>Admin Risk Guard</span>
-            </span>
-            <span className="text-[9px] text-slate-400">
-              Rem: ${adminRiskState.remainingLossAllowance.toFixed(2)}
-            </span>
-          </div>
-
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-1 text-[9px] tabular-nums">
-            <div className="px-1.5 py-1 rounded bg-slate-900/90 border border-slate-800">
-              <span className="text-slate-500 block">Streak</span>
-              <span className="font-semibold text-slate-100">
-                {adminRiskState.consecutiveLosses}/{adminRiskState.maxConsecutiveLosses}
-              </span>
-            </div>
-            <div className="px-1.5 py-1 rounded bg-slate-900/90 border border-slate-800">
-              <span className="text-slate-500 block">Daily Trades</span>
-              <span className="font-semibold text-slate-100">
-                {adminRiskState.dailyTradesCount ?? 0}/{adminRiskState.maxDailyTrades ?? 50}
-              </span>
-            </div>
-            <div className="px-1.5 py-1 rounded bg-slate-900/90 border border-slate-800">
-              <span className="text-slate-500 block">Period Losses</span>
-              <span className="font-semibold text-slate-100">
-                {adminRiskState.totalLosses}/{adminRiskState.maxTotalLosses}
-              </span>
-            </div>
-            <div className="px-1.5 py-1 rounded bg-slate-900/90 border border-slate-800">
-              <span className="text-slate-500 block">Max Loss</span>
-              <span className="font-semibold text-slate-100">
-                ${adminRiskState.cumulativeLoss.toFixed(0)}/${adminRiskState.configuredMaxLoss.toFixed(0)}
-              </span>
-            </div>
-          </div>
-
-          {onResetRiskPeriod && (adminRiskState.halted || adminRiskState.totalLosses > 0 || adminRiskState.cumulativeLoss > 0) && (
-            <div className="pt-0.5">
-              {!confirmingPeriodReset ? (
-                <button
-                  type="button"
-                  disabled={isRunning || activeTradesCount > 0}
-                  onClick={() => setConfirmingPeriodReset(true)}
-                  className="w-full py-1 px-2 rounded bg-slate-900 hover:bg-slate-800 disabled:opacity-40 border border-slate-700/80 text-cyan-300 font-semibold text-[9px] uppercase flex items-center justify-center gap-1 cursor-pointer transition-colors"
-                >
-                  <RotateCcw className="w-2.5 h-2.5" />
-                  <span>Reset Risk Period</span>
-                </button>
-              ) : (
-                <div className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    disabled={resettingPeriod}
-                    onClick={handleConfirmPeriodReset}
-                    className="flex-1 py-1 px-2 rounded bg-amber-600 hover:bg-amber-500 text-slate-950 font-bold text-[9px] uppercase cursor-pointer"
-                  >
-                    {resettingPeriod ? 'Resetting...' : 'Confirm Reset'}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={resettingPeriod}
-                    onClick={() => setConfirmingPeriodReset(false)}
-                    className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[9px] uppercase cursor-pointer"
-                  >
-                    Cancel
-                  </button>
-                </div>
-              )}
-            </div>
-          )}
-        </div>
-      )}
 
       {/* 8. Execution Actions */}
       {executionMode === 'automated' ? (

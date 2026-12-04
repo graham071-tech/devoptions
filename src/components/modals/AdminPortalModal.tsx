@@ -24,6 +24,9 @@ import {
   Crown,
   Eye,
   EyeOff,
+  Sliders,
+  RotateCcw,
+  Save,
 } from 'lucide-react';
 
 interface AdminPortalModalProps {
@@ -41,7 +44,7 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
 }) => {
   const { showToast } = useToast();
 
-  const [activeTab, setActiveTab] = useState<'users' | 'metrics' | 'new-admin'>('users');
+  const [activeTab, setActiveTab] = useState<'users' | 'guard' | 'metrics' | 'new-admin'>('users');
   const [metrics, setMetrics] = useState<AdminMetrics | null>(null);
   const [users, setUsers] = useState<AdminUserRecord[]>([]);
   const [loading, setLoading] = useState<boolean>(false);
@@ -67,7 +70,22 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
   const [riskState, setRiskState] = useState<AdminRiskState | null>(null);
   const [resettingPeriod, setResettingPeriod] = useState<boolean>(false);
 
+  // Editable Admin Guard parameter form state
+  const [guardMaxConsecutive, setGuardMaxConsecutive] = useState<string>('3');
+  const [guardMaxDailyTrades, setGuardMaxDailyTrades] = useState<string>('50');
+  const [guardMaxTotalLosses, setGuardMaxTotalLosses] = useState<string>('5');
+  const [guardMaxLoss, setGuardMaxLoss] = useState<string>('100');
+  const [savingGuardParams, setSavingGuardParams] = useState<boolean>(false);
+
   const isAdmin = currentUser?.role === 'admin';
+
+  const syncGuardInputsFromState = (rs: AdminRiskState | null) => {
+    if (!rs) return;
+    setGuardMaxConsecutive(String(rs.maxConsecutiveLosses));
+    setGuardMaxDailyTrades(String(rs.maxDailyTrades ?? 50));
+    setGuardMaxTotalLosses(String(rs.maxTotalLosses));
+    setGuardMaxLoss(String(rs.configuredMaxLoss));
+  };
 
   const loadData = async () => {
     if (!isAdmin) return;
@@ -81,6 +99,7 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
       setMetrics(overviewData.metrics);
       setUsers(userList);
       setRiskState(fetchedRisk);
+      syncGuardInputsFromState(fetchedRisk);
     } catch (err: any) {
       showToast('error', 'Admin Access Error', err.message || 'Failed to load administrator data');
     } finally {
@@ -91,8 +110,12 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
   const handleResetRiskPeriod = async () => {
     setResettingPeriod(true);
     try {
-      const updated = await authClient.resetRiskControlPeriod();
+      const parsedMaxLoss = Number(guardMaxLoss);
+      const updated = await authClient.resetRiskControlPeriod(
+        Number.isFinite(parsedMaxLoss) && parsedMaxLoss > 0 ? parsedMaxLoss : undefined
+      );
       setRiskState(updated);
+      syncGuardInputsFromState(updated);
       showToast('success', 'Risk Period Reset', 'Protected administrator loss counters have been reset.');
     } catch (err: any) {
       showToast('error', 'Reset Blocked', err.message || 'Could not reset risk-control period.');
@@ -101,9 +124,81 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
     }
   };
 
+  const handleSaveGuardParameters = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const maxConsecutiveLosses = Number(guardMaxConsecutive);
+    const maxDailyTrades = Number(guardMaxDailyTrades);
+    const maxTotalLosses = Number(guardMaxTotalLosses);
+    const maxLoss = Number(guardMaxLoss);
+
+    if (!Number.isInteger(maxConsecutiveLosses) || maxConsecutiveLosses < 1 || maxConsecutiveLosses > 100) {
+      showToast('error', 'Invalid Parameter', 'Max consecutive losses must be a whole number between 1 and 100.');
+      return;
+    }
+    if (!Number.isInteger(maxDailyTrades) || maxDailyTrades < 1 || maxDailyTrades > 10000) {
+      showToast('error', 'Invalid Parameter', 'Max daily trades must be a whole number between 1 and 10,000.');
+      return;
+    }
+    if (!Number.isInteger(maxTotalLosses) || maxTotalLosses < 1 || maxTotalLosses > 1000) {
+      showToast('error', 'Invalid Parameter', 'Max period total losses must be a whole number between 1 and 1,000.');
+      return;
+    }
+    if (!Number.isFinite(maxLoss) || maxLoss < 1 || maxLoss > 1000000) {
+      showToast('error', 'Invalid Parameter', 'Maximum loss limit must be between $1 and $1,000,000.');
+      return;
+    }
+
+    setSavingGuardParams(true);
+    try {
+      const updated = await authClient.updateAdminGuardParameters({
+        maxConsecutiveLosses,
+        maxDailyTrades,
+        maxTotalLosses,
+        maxLoss,
+      });
+      setRiskState(updated);
+      syncGuardInputsFromState(updated);
+      showToast(
+        'success',
+        'Admin Guard Updated',
+        `Saved limits: ${maxConsecutiveLosses} streak losses, ${maxDailyTrades} trades/day, ${maxTotalLosses} period losses, $${maxLoss} max loss.`
+      );
+    } catch (err: any) {
+      showToast('error', 'Update Failed', err.message || 'Could not save Admin Guard parameters.');
+    } finally {
+      setSavingGuardParams(false);
+    }
+  };
+
+  const handleRestoreDefaultGuardParams = async () => {
+    setGuardMaxConsecutive('3');
+    setGuardMaxDailyTrades('50');
+    setGuardMaxTotalLosses('5');
+    setGuardMaxLoss('100');
+    setSavingGuardParams(true);
+    try {
+      const updated = await authClient.updateAdminGuardParameters({
+        maxConsecutiveLosses: 3,
+        maxDailyTrades: 50,
+        maxTotalLosses: 5,
+        maxLoss: 100,
+      });
+      setRiskState(updated);
+      syncGuardInputsFromState(updated);
+      showToast('success', 'Defaults Restored', 'Admin Guard reset to 3 streak, 50/day trades, 5 total losses, $100 max loss.');
+    } catch (err: any) {
+      showToast('error', 'Restore Failed', err.message || 'Could not restore defaults.');
+    } finally {
+      setSavingGuardParams(false);
+    }
+  };
+
   useEffect(() => {
     if (isOpen && isAdmin) {
       loadData();
+      return authClient.subscribeRiskState((rs) => {
+        setRiskState(rs);
+      });
     }
   }, [isOpen, isAdmin]);
 
@@ -300,10 +395,10 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
         </div>
 
         {/* Navigation Tabs */}
-        <div className="px-5 pt-3 border-b border-slate-800/80 flex items-center gap-2 bg-slate-950/40 text-xs shrink-0">
+        <div className="px-5 pt-3 border-b border-slate-800/80 flex items-center gap-2 bg-slate-950/40 text-xs shrink-0 overflow-x-auto">
           <button
             onClick={() => setActiveTab('users')}
-            className={`flex items-center gap-2 px-3 py-2 font-semibold border-b-2 transition-colors cursor-pointer ${
+            className={`flex items-center gap-2 px-3 py-2 font-semibold border-b-2 transition-colors cursor-pointer shrink-0 ${
               activeTab === 'users'
                 ? 'border-amber-400 text-amber-300 bg-slate-900/40'
                 : 'border-transparent text-slate-400 hover:text-slate-200'
@@ -313,8 +408,24 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
             <span>User Accounts ({users.length})</span>
           </button>
           <button
+            onClick={() => setActiveTab('guard')}
+            className={`flex items-center gap-2 px-3 py-2 font-semibold border-b-2 transition-colors cursor-pointer shrink-0 ${
+              activeTab === 'guard'
+                ? 'border-cyan-400 text-cyan-300 bg-slate-900/40'
+                : 'border-transparent text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <ShieldCheck className="w-3.5 h-3.5" />
+            <span>Admin Guard</span>
+            {riskState?.halted && (
+              <span className="px-1.5 py-0.2 rounded bg-rose-500/20 text-rose-300 border border-rose-500/40 text-[9px] font-mono font-bold uppercase">
+                HALTED
+              </span>
+            )}
+          </button>
+          <button
             onClick={() => setActiveTab('metrics')}
-            className={`flex items-center gap-2 px-3 py-2 font-semibold border-b-2 transition-colors cursor-pointer ${
+            className={`flex items-center gap-2 px-3 py-2 font-semibold border-b-2 transition-colors cursor-pointer shrink-0 ${
               activeTab === 'metrics'
                 ? 'border-amber-400 text-amber-300 bg-slate-900/40'
                 : 'border-transparent text-slate-400 hover:text-slate-200'
@@ -325,7 +436,7 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
           </button>
           <button
             onClick={() => setActiveTab('new-admin')}
-            className={`flex items-center gap-2 px-3 py-2 font-semibold border-b-2 transition-colors cursor-pointer ${
+            className={`flex items-center gap-2 px-3 py-2 font-semibold border-b-2 transition-colors cursor-pointer shrink-0 ${
               activeTab === 'new-admin'
                 ? 'border-amber-400 text-amber-300 bg-slate-900/40'
                 : 'border-transparent text-slate-400 hover:text-slate-200'
@@ -674,7 +785,235 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
             </div>
           )}
 
-          {/* TAB 2: SYSTEM METRICS */}
+          {/* TAB 2: ADMIN GUARD & CONFIGURABLE PARAMETERS */}
+          {activeTab === 'guard' && (
+            <div className="space-y-4">
+              {riskState?.enabled ? (
+                <>
+                  {/* Live Guard Telemetry & Reset Controls */}
+                  <div
+                    className={`p-4 rounded-xl border space-y-3 ${
+                      riskState.halted
+                        ? 'bg-rose-950/20 border-rose-500/40'
+                        : 'bg-slate-900/60 border-cyan-500/30'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        {riskState.halted ? (
+                          <ShieldAlert className="w-5 h-5 text-rose-400" />
+                        ) : (
+                          <ShieldCheck className="w-5 h-5 text-cyan-400" />
+                        )}
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <h3 className="text-xs font-bold text-slate-100 uppercase font-mono">
+                              Admin Risk Guard ({riskState.activeMode.toUpperCase()} / Demo &amp; Real)
+                            </h3>
+                            <span
+                              className={`px-2 py-0.5 rounded text-[9px] font-mono font-bold uppercase ${
+                                riskState.halted
+                                  ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
+                                  : 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                              }`}
+                            >
+                              {riskState.halted ? 'HALTED' : 'ACTIVE'}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-slate-400 mt-0.5">
+                            Enforced server-side across manual trades, automated bots, Demo and Real accounts.
+                          </p>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={resettingPeriod}
+                        onClick={handleResetRiskPeriod}
+                        className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-slate-950 font-bold text-[10px] uppercase cursor-pointer transition-colors"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        <span>{resettingPeriod ? 'Resetting...' : 'Reset Risk Period'}</span>
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs font-mono">
+                      <div className="p-2.5 rounded-lg bg-slate-950 border border-slate-800">
+                        <span className="text-[10px] text-slate-500 block">Consecutive Losses</span>
+                        <span className="font-bold text-slate-100">
+                          {riskState.consecutiveLosses} / {riskState.maxConsecutiveLosses}
+                        </span>
+                      </div>
+                      <div className="p-2.5 rounded-lg bg-slate-950 border border-slate-800">
+                        <span className="text-[10px] text-slate-500 block">Daily Trades</span>
+                        <span className="font-bold text-slate-100">
+                          {riskState.dailyTradesCount ?? 0} / {riskState.maxDailyTrades ?? 50}
+                        </span>
+                      </div>
+                      <div className="p-2.5 rounded-lg bg-slate-950 border border-slate-800">
+                        <span className="text-[10px] text-slate-500 block">Period Total Losses</span>
+                        <span className="font-bold text-slate-100">
+                          {riskState.totalLosses} / {riskState.maxTotalLosses}
+                        </span>
+                      </div>
+                      <div className="p-2.5 rounded-lg bg-slate-950 border border-slate-800">
+                        <span className="text-[10px] text-slate-500 block">Cumulative / Max Loss</span>
+                        <span className="font-bold text-slate-100">
+                          ${riskState.cumulativeLoss.toFixed(2)} / ${riskState.configuredMaxLoss.toFixed(2)}
+                        </span>
+                      </div>
+                      <div className="p-2.5 rounded-lg bg-slate-950 border border-slate-800">
+                        <span className="text-[10px] text-slate-500 block">Remaining Allowance</span>
+                        <span className="font-bold text-emerald-400">
+                          ${riskState.remainingLossAllowance.toFixed(2)}
+                        </span>
+                      </div>
+                    </div>
+
+                    {riskState.halted && riskState.haltReason && (
+                      <div className="p-2.5 rounded-lg bg-rose-950/40 border border-rose-500/40 text-rose-200 text-[11px] font-mono">
+                        {riskState.haltReason}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Configurable Admin Guard Parameters Form */}
+                  <form
+                    onSubmit={handleSaveGuardParameters}
+                    className="p-4 rounded-xl bg-slate-900/50 border border-slate-800 space-y-4"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <Sliders className="w-4 h-4 text-amber-400" />
+                        <div>
+                          <h3 className="text-xs font-bold text-slate-100 uppercase font-mono">
+                            Admin Guard Parameters
+                          </h3>
+                          <p className="text-[11px] text-slate-400">
+                            Customize loss streaks, daily trade allowance, period loss cap, and dollar max loss.
+                          </p>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={savingGuardParams}
+                        onClick={handleRestoreDefaultGuardParams}
+                        className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 border border-slate-700 text-slate-300 text-[10px] font-mono cursor-pointer transition-colors"
+                      >
+                        Restore Defaults (3 / 50 / 5 / $100)
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                      <div className="p-3 rounded-lg bg-slate-950/80 border border-slate-800 space-y-1.5">
+                        <label className="text-[10px] font-mono uppercase text-slate-400 block">
+                          Max Consecutive Losses (Back-to-Back)
+                        </label>
+                        <input
+                          type="number"
+                          min={1}
+                          max={100}
+                          step={1}
+                          required
+                          value={guardMaxConsecutive}
+                          onChange={(e) => setGuardMaxConsecutive(e.target.value)}
+                          className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-slate-100 font-mono font-bold focus:outline-none focus:border-cyan-500"
+                        />
+                        <span className="text-[10px] text-slate-500 block">
+                          Halts trading automatically after this many losses in a row (default: 3).
+                        </span>
+                      </div>
+
+                      <div className="p-3 rounded-lg bg-slate-950/80 border border-slate-800 space-y-1.5">
+                        <label className="text-[10px] font-mono uppercase text-slate-400 block">
+                          Max Trades Per Day
+                        </label>
+                        <input
+                          type="number"
+                          min={1}
+                          max={10000}
+                          step={1}
+                          required
+                          value={guardMaxDailyTrades}
+                          onChange={(e) => setGuardMaxDailyTrades(e.target.value)}
+                          className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-slate-100 font-mono font-bold focus:outline-none focus:border-cyan-500"
+                        />
+                        <span className="text-[10px] text-slate-500 block">
+                          Daily UTC trade ceiling before auto-pause until tomorrow (default: 50).
+                        </span>
+                      </div>
+
+                      <div className="p-3 rounded-lg bg-slate-950/80 border border-slate-800 space-y-1.5">
+                        <label className="text-[10px] font-mono uppercase text-slate-400 block">
+                          Max Period Total Losses
+                        </label>
+                        <input
+                          type="number"
+                          min={1}
+                          max={1000}
+                          step={1}
+                          required
+                          value={guardMaxTotalLosses}
+                          onChange={(e) => setGuardMaxTotalLosses(e.target.value)}
+                          className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-slate-100 font-mono font-bold focus:outline-none focus:border-cyan-500"
+                        />
+                        <span className="text-[10px] text-slate-500 block">
+                          Total losing trades allowed before requiring a period reset (default: 5).
+                        </span>
+                      </div>
+
+                      <div className="p-3 rounded-lg bg-slate-950/80 border border-slate-800 space-y-1.5">
+                        <label className="text-[10px] font-mono uppercase text-slate-400 block">
+                          Max Loss Limit ($ USD)
+                        </label>
+                        <div className="relative">
+                          <span className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-500 font-mono">
+                            $
+                          </span>
+                          <input
+                            type="number"
+                            min={1}
+                            max={1000000}
+                            step="any"
+                            required
+                            value={guardMaxLoss}
+                            onChange={(e) => setGuardMaxLoss(e.target.value)}
+                            className="w-full bg-slate-900 border border-slate-700 rounded-lg pl-7 pr-3 py-1.5 text-slate-100 font-mono font-bold focus:outline-none focus:border-cyan-500"
+                          />
+                        </div>
+                        <span className="text-[10px] text-slate-500 block">
+                          Cumulative session drawdown ceiling in USD (default: $100).
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+                      <button
+                        type="submit"
+                        disabled={savingGuardParams}
+                        className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 disabled:opacity-50 text-slate-950 font-bold text-xs uppercase tracking-wider cursor-pointer transition-colors"
+                      >
+                        <Save className="w-3.5 h-3.5" />
+                        <span>{savingGuardParams ? 'Saving...' : 'Save Guard Parameters'}</span>
+                      </button>
+                    </div>
+                  </form>
+                </>
+              ) : (
+                <div className="p-5 rounded-xl bg-slate-900/60 border border-slate-800 text-center space-y-2">
+                  <ShieldCheck className="w-7 h-7 text-slate-500 mx-auto" />
+                  <h3 className="text-xs font-bold text-slate-200 uppercase font-mono">
+                    Protected Administrator Guard Not Active
+                  </h3>
+                  <p className="text-[11px] text-slate-400 max-w-md mx-auto">
+                    Admin Guard telemetry and parameter editing apply to the protected root administrator account (francisgraham).
+                  </p>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* TAB 3: SYSTEM METRICS */}
           {activeTab === 'metrics' && (
             <div className="space-y-4">
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
@@ -741,62 +1080,23 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                 </div>
               </div>
 
-              {/* Protected Admin Risk-Control Period */}
               {riskState?.enabled && (
-                <div className="p-4 rounded-xl bg-slate-900/50 border border-cyan-500/30 space-y-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <ShieldCheck className="w-4 h-4 text-cyan-400" />
-                      <h3 className="text-xs font-bold text-slate-100 uppercase font-mono">
-                        Exclusive Admin Loss Protection ({riskState.activeMode.toUpperCase()} / All Modes)
-                      </h3>
-                    </div>
-                    <button
-                      type="button"
-                      disabled={resettingPeriod}
-                      onClick={handleResetRiskPeriod}
-                      className="px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-slate-950 font-bold text-[10px] uppercase cursor-pointer"
-                    >
-                      {resettingPeriod ? 'Resetting...' : 'Reset Risk Period'}
-                    </button>
+                <div className="p-3.5 rounded-xl bg-slate-900/50 border border-cyan-500/30 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-mono">
+                    <ShieldCheck className="w-4 h-4 text-cyan-400" />
+                    <span className="text-slate-200 font-semibold">
+                      Admin Guard: {riskState.consecutiveLosses}/{riskState.maxConsecutiveLosses} streak •{' '}
+                      {riskState.dailyTradesCount ?? 0}/{riskState.maxDailyTrades ?? 50} trades/day • $
+                      {riskState.cumulativeLoss.toFixed(0)}/${riskState.configuredMaxLoss.toFixed(0)} max loss
+                    </span>
                   </div>
-                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs font-mono">
-                    <div className="p-2.5 rounded-lg bg-slate-950 border border-slate-800">
-                      <span className="text-[10px] text-slate-500 block">Consecutive Losses</span>
-                      <span className="font-bold text-slate-100">
-                        {riskState.consecutiveLosses} / {riskState.maxConsecutiveLosses}
-                      </span>
-                    </div>
-                    <div className="p-2.5 rounded-lg bg-slate-950 border border-slate-800">
-                      <span className="text-[10px] text-slate-500 block">Daily Trades</span>
-                      <span className="font-bold text-slate-100">
-                        {riskState.dailyTradesCount ?? 0} / {riskState.maxDailyTrades ?? 50}
-                      </span>
-                    </div>
-                    <div className="p-2.5 rounded-lg bg-slate-950 border border-slate-800">
-                      <span className="text-[10px] text-slate-500 block">Period Total Losses</span>
-                      <span className="font-bold text-slate-100">
-                        {riskState.totalLosses} / {riskState.maxTotalLosses}
-                      </span>
-                    </div>
-                    <div className="p-2.5 rounded-lg bg-slate-950 border border-slate-800">
-                      <span className="text-[10px] text-slate-500 block">Cumulative / Max Loss</span>
-                      <span className="font-bold text-slate-100">
-                        ${riskState.cumulativeLoss.toFixed(2)} / ${riskState.configuredMaxLoss.toFixed(2)}
-                      </span>
-                    </div>
-                    <div className="p-2.5 rounded-lg bg-slate-950 border border-slate-800">
-                      <span className="text-[10px] text-slate-500 block">Remaining Allowance</span>
-                      <span className="font-bold text-emerald-400">
-                        ${riskState.remainingLossAllowance.toFixed(2)}
-                      </span>
-                    </div>
-                  </div>
-                  {riskState.halted && riskState.haltReason && (
-                    <div className="p-2.5 rounded-lg bg-rose-950/30 border border-rose-500/40 text-rose-200 text-[11px] font-mono">
-                      {riskState.haltReason}
-                    </div>
-                  )}
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('guard')}
+                    className="px-3 py-1 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 text-cyan-300 font-mono font-bold text-[10px] uppercase cursor-pointer"
+                  >
+                    Configure Admin Guard &rarr;
+                  </button>
                 </div>
               )}
 

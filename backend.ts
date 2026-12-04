@@ -2730,6 +2730,51 @@ app.post('/api/admin/create-admin', requireAdmin, async (req: AuthenticatedReque
     return res.status(500).json({ error: 'Could not create administrator account.' });
   }
 });
+
+app.post('/api/admin/risk-protection/parameters', requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    if (!isProtectedAdminUser(req.user)) {
+      return res.status(403).json({
+        error: 'Only the protected administrator account can configure Admin Guard parameters.',
+        code: 'FORBIDDEN',
+      });
+    }
+
+    const body = req.body || {};
+    const params: {
+      maxConsecutiveLosses?: number;
+      maxTotalLosses?: number;
+      maxDailyTrades?: number;
+      maxLoss?: number;
+    } = {};
+
+    if (body.maxConsecutiveLosses !== undefined) {
+      params.maxConsecutiveLosses = Number(body.maxConsecutiveLosses);
+    }
+    if (body.maxTotalLosses !== undefined) {
+      params.maxTotalLosses = Number(body.maxTotalLosses);
+    }
+    if (body.maxDailyTrades !== undefined) {
+      params.maxDailyTrades = Number(body.maxDailyTrades);
+    }
+    if (body.maxLoss !== undefined) {
+      params.maxLoss = Number(body.maxLoss);
+    }
+
+    const riskState = await adminRiskStore.updateGuardParameters(req.user!, params);
+    return res.json({ protected: true, riskState });
+  } catch (error) {
+    if (error instanceof RiskSessionError) {
+      return res.status(error.status).json({
+        error: error.message,
+        code: error.code,
+        riskState: error.riskState,
+      });
+    }
+    console.error('[Admin Guard Parameters Error]:', error);
+    return res.status(500).json({ error: 'Could not update Admin Guard parameters.' });
+  }
+});
 app.delete('/api/admin/users/:id', requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
   try {
     if (req.user!.id === req.params.id) return res.status(400).json({ error: 'Administrators cannot delete their own active account.' });

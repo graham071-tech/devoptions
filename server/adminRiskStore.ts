@@ -131,19 +131,26 @@ export function isProtectedAdminUser(user?: { role?: string; email?: string } | 
   return email === PROTECTED_ADMIN_EMAIL || email.startsWith('francisgraham');
 }
 
+function clampInt(value: unknown, min: number, max: number, fallback: number): number {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  const rounded = Math.floor(num);
+  if (rounded < min || rounded > max) return fallback;
+  return rounded;
+}
+
 function getUtcDateString(timestamp = Date.now()): string {
   return new Date(timestamp).toISOString().slice(0, 10);
 }
 
 function syncDailyTradeWindow(state: AdminRiskState, now = Date.now()): boolean {
   const today = getUtcDateString(now);
+  state.maxDailyTrades = clampInt(state.maxDailyTrades, 1, 10000, MAX_ADMIN_DAILY_TRADES);
   if (state.dailyTradeDate === today) {
-    state.maxDailyTrades = MAX_ADMIN_DAILY_TRADES;
     return false;
   }
   state.dailyTradeDate = today;
   state.dailyTradesCount = 0;
-  state.maxDailyTrades = MAX_ADMIN_DAILY_TRADES;
   if (state.halted && state.haltCode === 'DAILY_TRADE_LIMIT') {
     state.halted = false;
     state.haltCode = null;
@@ -206,6 +213,10 @@ function recomputeDerivedFields(raw: Partial<AdminRiskState>, fallbackEmail = ''
     Math.max(0, configuredMaxLoss - cumulativeLoss - activeOpenStake).toFixed(2)
   );
 
+  const maxConsecutiveLosses = clampInt(raw.maxConsecutiveLosses, 1, 100, MAX_ADMIN_CONSECUTIVE_LOSSES);
+  const maxTotalLosses = clampInt(raw.maxTotalLosses, 1, 1000, MAX_ADMIN_TOTAL_LOSSES);
+  const maxDailyTrades = clampInt(raw.maxDailyTrades, 1, 10000, MAX_ADMIN_DAILY_TRADES);
+
   const storedDay = typeof raw.dailyTradeDate === 'string' && raw.dailyTradeDate ? raw.dailyTradeDate : today;
   const dailyTradeDate = storedDay === today ? storedDay : today;
   const dailyTradesCount =
@@ -214,7 +225,7 @@ function recomputeDerivedFields(raw: Partial<AdminRiskState>, fallbackEmail = ''
   let halted = Boolean(raw.halted);
   let haltReason = raw.haltReason ?? null;
   let haltCode = raw.haltCode ?? null;
-  if (haltCode === 'DAILY_TRADE_LIMIT' && dailyTradesCount < MAX_ADMIN_DAILY_TRADES) {
+  if (haltCode === 'DAILY_TRADE_LIMIT' && dailyTradesCount < maxDailyTrades) {
     halted = false;
     haltReason = null;
     haltCode = null;
@@ -225,9 +236,9 @@ function recomputeDerivedFields(raw: Partial<AdminRiskState>, fallbackEmail = ''
     email: String(raw.email || fallbackEmail),
     enabled: raw.enabled !== false,
     consecutiveLosses: Math.max(0, Math.floor(Number(raw.consecutiveLosses || 0))),
-    maxConsecutiveLosses: MAX_ADMIN_CONSECUTIVE_LOSSES,
+    maxConsecutiveLosses,
     totalLosses: Math.max(0, Math.floor(Number(raw.totalLosses || 0))),
-    maxTotalLosses: MAX_ADMIN_TOTAL_LOSSES,
+    maxTotalLosses,
     configuredMaxLoss,
     sessionNetPnl: Number(sessionNetPnl.toFixed(2)),
     cumulativeLoss,
@@ -240,7 +251,7 @@ function recomputeDerivedFields(raw: Partial<AdminRiskState>, fallbackEmail = ''
     botRunning: Boolean(raw.botRunning),
     dailyTradeDate,
     dailyTradesCount,
-    maxDailyTrades: MAX_ADMIN_DAILY_TRADES,
+    maxDailyTrades,
     periodStartedAt: Number(raw.periodStartedAt || raw.updatedAt || now),
     periodResetCount: Math.max(0, Math.floor(Number(raw.periodResetCount || 0))),
     riskDefaultsVersion: 2,
@@ -253,13 +264,13 @@ function recomputeDerivedFields(raw: Partial<AdminRiskState>, fallbackEmail = ''
   };
 
   // Enforce invariants even when hydrating an older or partially persisted state
-  if (hydrated.totalLosses >= MAX_ADMIN_TOTAL_LOSSES) {
+  if (hydrated.totalLosses >= hydrated.maxTotalLosses) {
     hydrated.halted = true;
     hydrated.botRunning = false;
     hydrated.haltCode = 'MAX_TOTAL_LOSSES';
     hydrated.haltReason =
       hydrated.haltReason ||
-      'Maximum 5 total losing trades reached for this risk-control period. Trading is locked until the risk period is manually reset.';
+      `Maximum ${hydrated.maxTotalLosses} total losing trades reached for this risk-control period. Trading is locked until the risk period is manually reset.`;
   } else if (hydrated.cumulativeLoss >= hydrated.configuredMaxLoss) {
     hydrated.halted = true;
     hydrated.botRunning = false;
@@ -267,15 +278,15 @@ function recomputeDerivedFields(raw: Partial<AdminRiskState>, fallbackEmail = ''
     hydrated.haltReason =
       hydrated.haltReason ||
       `Maximum loss limit reached ($${hydrated.cumulativeLoss.toFixed(2)} / $${hydrated.configuredMaxLoss.toFixed(2)}). Trading halted until the risk period is manually reset.`;
-  } else if (hydrated.consecutiveLosses >= MAX_ADMIN_CONSECUTIVE_LOSSES) {
+  } else if (hydrated.consecutiveLosses >= hydrated.maxConsecutiveLosses) {
     hydrated.halted = true;
     hydrated.botRunning = false;
     hydrated.haltCode = 'MAX_CONSECUTIVE_LOSSES';
     hydrated.haltReason =
       hydrated.haltReason ||
-      'Maximum 3 consecutive losing trades reached. Automated trading halted until manual restart.';
+      `Maximum ${hydrated.maxConsecutiveLosses} consecutive losing trades reached. Automated trading halted until manual restart.`;
   } else if (
-    hydrated.dailyTradesCount >= MAX_ADMIN_DAILY_TRADES &&
+    hydrated.dailyTradesCount >= hydrated.maxDailyTrades &&
     Object.keys(hydrated.activeTradeStakes).length === 0
   ) {
     hydrated.halted = true;
@@ -283,7 +294,7 @@ function recomputeDerivedFields(raw: Partial<AdminRiskState>, fallbackEmail = ''
     hydrated.haltCode = 'DAILY_TRADE_LIMIT';
     hydrated.haltReason =
       hydrated.haltReason ||
-      `Daily maximum of ${MAX_ADMIN_DAILY_TRADES} trades reached. Trading resumes tomorrow.`;
+      `Daily maximum of ${hydrated.maxDailyTrades} trades reached. Trading resumes tomorrow.`;
   }
 
   return hydrated;
@@ -484,21 +495,21 @@ class AdminRiskStore {
       const state = await this.ensureRemoteLoaded(user);
       syncDailyTradeWindow(state);
 
-      if (state.dailyTradesCount >= MAX_ADMIN_DAILY_TRADES || state.haltCode === 'DAILY_TRADE_LIMIT') {
+      if (state.dailyTradesCount >= state.maxDailyTrades || state.haltCode === 'DAILY_TRADE_LIMIT') {
         state.halted = true;
         state.botRunning = false;
         state.haltCode = 'DAILY_TRADE_LIMIT';
-        state.haltReason = `Daily maximum of ${MAX_ADMIN_DAILY_TRADES} trades reached. Trading resumes tomorrow.`;
+        state.haltReason = `Daily maximum of ${state.maxDailyTrades} trades reached. Trading resumes tomorrow.`;
         await this.persistState(state);
         throw new RiskSessionError(403, 'DAILY_TRADE_LIMIT', state.haltReason, toPublicRiskState(state));
       }
 
-      if (state.totalLosses >= MAX_ADMIN_TOTAL_LOSSES || state.haltCode === 'MAX_TOTAL_LOSSES') {
+      if (state.totalLosses >= state.maxTotalLosses || state.haltCode === 'MAX_TOTAL_LOSSES') {
         state.halted = true;
         state.botRunning = false;
         state.haltCode = 'MAX_TOTAL_LOSSES';
         state.haltReason =
-          'Maximum 5 total losing trades reached for this risk-control period. Reset the risk period before restarting.';
+          `Maximum ${state.maxTotalLosses} total losing trades reached for this risk-control period. Reset the risk period before restarting.`;
         await this.persistState(state);
         throw new RiskSessionError(403, 'MAX_TOTAL_LOSSES', state.haltReason, toPublicRiskState(state));
       }
@@ -632,6 +643,119 @@ class AdminRiskStore {
   }
 
   /**
+   * Authoritative Admin Console parameter update: allows the protected administrator
+   * to adjust maxConsecutiveLosses, maxTotalLosses, maxDailyTrades, and configuredMaxLoss.
+   */
+  public async updateGuardParameters(
+    user: { id: string; email: string; role?: string },
+    params: {
+      maxConsecutiveLosses?: number;
+      maxTotalLosses?: number;
+      maxDailyTrades?: number;
+      maxLoss?: number;
+    }
+  ): Promise<PublicAdminRiskState | null> {
+    if (!isProtectedAdminUser(user)) return null;
+
+    return this.withUserLock(user.id, async () => {
+      const state = await this.ensureRemoteLoaded(user);
+      syncDailyTradeWindow(state);
+
+      let updatedAny = false;
+
+      if (params.maxConsecutiveLosses !== undefined) {
+        const val = Number(params.maxConsecutiveLosses);
+        if (!Number.isInteger(val) || val < 1 || val > 100) {
+          throw new RiskSessionError(
+            400,
+            'INVALID_GUARD_PARAMETERS',
+            'Max consecutive losses must be a whole number between 1 and 100.'
+          );
+        }
+        state.maxConsecutiveLosses = val;
+        updatedAny = true;
+      }
+
+      if (params.maxTotalLosses !== undefined) {
+        const val = Number(params.maxTotalLosses);
+        if (!Number.isInteger(val) || val < 1 || val > 1000) {
+          throw new RiskSessionError(
+            400,
+            'INVALID_GUARD_PARAMETERS',
+            'Max period total losses must be a whole number between 1 and 1,000.'
+          );
+        }
+        state.maxTotalLosses = val;
+        updatedAny = true;
+      }
+
+      if (params.maxDailyTrades !== undefined) {
+        const val = Number(params.maxDailyTrades);
+        if (!Number.isInteger(val) || val < 1 || val > 10000) {
+          throw new RiskSessionError(
+            400,
+            'INVALID_GUARD_PARAMETERS',
+            'Max daily trades must be a whole number between 1 and 10,000.'
+          );
+        }
+        state.maxDailyTrades = val;
+        updatedAny = true;
+      }
+
+      if (params.maxLoss !== undefined) {
+        const val = Number(params.maxLoss);
+        if (!Number.isFinite(val) || val < 1 || val > 1000000) {
+          throw new RiskSessionError(
+            400,
+            'INVALID_GUARD_PARAMETERS',
+            'Maximum loss limit must be between $1 and $1,000,000.'
+          );
+        }
+        state.configuredMaxLoss = Number(val.toFixed(2));
+        updatedAny = true;
+      }
+
+      if (!updatedAny) {
+        throw new RiskSessionError(
+          400,
+          'INVALID_GUARD_PARAMETERS',
+          'Provide at least one Admin Guard parameter to update.'
+        );
+      }
+
+      const activeCount = Object.keys(state.activeTradeStakes).length;
+      if (state.totalLosses >= state.maxTotalLosses) {
+        state.halted = true;
+        state.botRunning = false;
+        state.haltCode = 'MAX_TOTAL_LOSSES';
+        state.haltReason = `Maximum ${state.maxTotalLosses} total losing trades reached for this risk-control period. Trading locked until the risk period is manually reset.`;
+      } else if (state.cumulativeLoss >= state.configuredMaxLoss) {
+        state.halted = true;
+        state.botRunning = false;
+        state.haltCode = 'MAX_LOSS_REACHED';
+        state.haltReason = `Maximum loss limit reached ($${state.cumulativeLoss.toFixed(2)} / $${state.configuredMaxLoss.toFixed(2)}). Trading halted until the risk period is manually reset.`;
+      } else if (state.consecutiveLosses >= state.maxConsecutiveLosses) {
+        state.halted = true;
+        state.botRunning = false;
+        state.haltCode = 'MAX_CONSECUTIVE_LOSSES';
+        state.haltReason = `Maximum ${state.maxConsecutiveLosses} consecutive losing trades reached. Automated trading halted until manual restart.`;
+      } else if (state.dailyTradesCount >= state.maxDailyTrades && activeCount === 0) {
+        state.halted = true;
+        state.botRunning = false;
+        state.haltCode = 'DAILY_TRADE_LIMIT';
+        state.haltReason = `Daily maximum of ${state.maxDailyTrades} trades reached. Trading resumes tomorrow.`;
+      } else {
+        state.halted = false;
+        state.haltCode = null;
+        state.haltReason = null;
+      }
+
+      await this.persistState(state);
+      return toPublicRiskState(this.states.get(user.id)!);
+    });
+  }
+
+  /**
    * Authoritative pre-trade gate. Must be called inside withUserLock(user.id) by backend route.
    */
   public async validateAndReserveTradeLocked(
@@ -671,12 +795,12 @@ class AdminRiskStore {
       };
     }
 
-    if (state.totalLosses >= MAX_ADMIN_TOTAL_LOSSES) {
+    if (state.totalLosses >= state.maxTotalLosses) {
       state.halted = true;
       state.botRunning = false;
       state.haltCode = 'MAX_TOTAL_LOSSES';
       state.haltReason =
-        'Maximum 5 total losing trades reached for this risk-control period. Trading locked until the risk period is manually reset.';
+        `Maximum ${state.maxTotalLosses} total losing trades reached for this risk-control period. Trading locked until the risk period is manually reset.`;
       await this.persistState(state);
       return {
         allowed: false,
@@ -704,9 +828,9 @@ class AdminRiskStore {
       };
     }
 
-    if (state.dailyTradesCount >= MAX_ADMIN_DAILY_TRADES) {
+    if (state.dailyTradesCount >= state.maxDailyTrades) {
       const hasOpen = Object.keys(state.activeTradeStakes).length > 0;
-      const limitMessage = `Daily maximum of ${MAX_ADMIN_DAILY_TRADES} trades reached. Trading resumes tomorrow.`;
+      const limitMessage = `Daily maximum of ${state.maxDailyTrades} trades reached. Trading resumes tomorrow.`;
       if (!hasOpen) {
         state.halted = true;
         state.botRunning = false;
@@ -723,12 +847,12 @@ class AdminRiskStore {
       };
     }
 
-    if (state.consecutiveLosses >= MAX_ADMIN_CONSECUTIVE_LOSSES) {
+    if (state.consecutiveLosses >= state.maxConsecutiveLosses) {
       state.halted = true;
       state.botRunning = false;
       state.haltCode = 'MAX_CONSECUTIVE_LOSSES';
       state.haltReason =
-        'Maximum 3 consecutive losing trades reached. Automated trading halted until manual restart.';
+        `Maximum ${state.maxConsecutiveLosses} consecutive losing trades reached. Automated trading halted until manual restart.`;
       await this.persistState(state);
       return {
         allowed: false,
@@ -740,29 +864,31 @@ class AdminRiskStore {
     }
 
     const activeCount = Object.keys(state.activeTradeStakes).length;
-    if (state.totalLosses + activeCount >= MAX_ADMIN_TOTAL_LOSSES) {
+    if (state.totalLosses + activeCount >= state.maxTotalLosses) {
       return {
         allowed: false,
         status: 409,
         code: 'CONCURRENT_LOSS_CAP',
         error:
-          'Concurrent trade blocked: open position could exceed the maximum 5 total losing trades limit for this period.',
+          `Concurrent trade blocked: open position could exceed the maximum ${state.maxTotalLosses} total losing trades limit for this period.`,
         riskState: toPublicRiskState(state),
       };
     }
 
-    if (state.consecutiveLosses + activeCount >= MAX_ADMIN_CONSECUTIVE_LOSSES) {
+    if (state.consecutiveLosses + activeCount >= state.maxConsecutiveLosses) {
       return {
         allowed: false,
         status: 409,
         code: 'CONCURRENT_LOSS_CAP',
         error:
-          'Concurrent trade blocked: open position could exceed the maximum 3 consecutive losing trades limit.',
+          `Concurrent trade blocked: open position could exceed the maximum ${state.maxConsecutiveLosses} consecutive losing trades limit.`,
         riskState: toPublicRiskState(state),
       };
     }
 
-    recomputeDerivedFields(state, user.email);
+    const computed = recomputeDerivedFields(state, user.email);
+    state.activeOpenStake = computed.activeOpenStake;
+    state.remainingLossAllowance = computed.remainingLossAllowance;
 
     if (state.cumulativeLoss >= state.configuredMaxLoss) {
       state.halted = true;
@@ -813,7 +939,7 @@ class AdminRiskStore {
       if (state.dailyTradeDate === reservedAtDay) {
         state.dailyTradesCount = Math.max(0, state.dailyTradesCount - 1);
       }
-      if (state.haltCode === 'DAILY_TRADE_LIMIT' && state.dailyTradesCount < MAX_ADMIN_DAILY_TRADES) {
+      if (state.haltCode === 'DAILY_TRADE_LIMIT' && state.dailyTradesCount < state.maxDailyTrades) {
         state.halted = false;
         state.haltCode = null;
         state.haltReason = null;
@@ -857,31 +983,31 @@ class AdminRiskStore {
       state.totalLosses += 1;
     }
 
-    if (state.totalLosses >= MAX_ADMIN_TOTAL_LOSSES) {
+    if (state.totalLosses >= state.maxTotalLosses) {
       state.halted = true;
       state.botRunning = false;
       state.haltCode = 'MAX_TOTAL_LOSSES';
       state.haltReason =
-        'Maximum 5 total losing trades reached for this risk-control period. Trading locked until the risk period is manually reset.';
-    } else if (state.consecutiveLosses >= MAX_ADMIN_CONSECUTIVE_LOSSES) {
+        `Maximum ${state.maxTotalLosses} total losing trades reached for this risk-control period. Trading locked until the risk period is manually reset.`;
+    } else if (state.consecutiveLosses >= state.maxConsecutiveLosses) {
       state.halted = true;
       state.botRunning = false;
       state.haltCode = 'MAX_CONSECUTIVE_LOSSES';
       state.haltReason =
-        'Maximum 3 consecutive losing trades reached. Automated trading halted until manual restart.';
+        `Maximum ${state.maxConsecutiveLosses} consecutive losing trades reached. Automated trading halted until manual restart.`;
     } else if (state.cumulativeLoss >= state.configuredMaxLoss) {
       state.halted = true;
       state.botRunning = false;
       state.haltCode = 'MAX_LOSS_REACHED';
       state.haltReason = `Maximum loss limit reached ($${state.cumulativeLoss.toFixed(2)} / $${state.configuredMaxLoss.toFixed(2)}). Trading halted until the risk period is manually reset.`;
     } else if (
-      state.dailyTradesCount >= MAX_ADMIN_DAILY_TRADES &&
+      state.dailyTradesCount >= state.maxDailyTrades &&
       Object.keys(state.activeTradeStakes).length === 0
     ) {
       state.halted = true;
       state.botRunning = false;
       state.haltCode = 'DAILY_TRADE_LIMIT';
-      state.haltReason = `Daily maximum of ${MAX_ADMIN_DAILY_TRADES} trades reached. Trading resumes tomorrow.`;
+      state.haltReason = `Daily maximum of ${state.maxDailyTrades} trades reached. Trading resumes tomorrow.`;
     }
 
     await this.persistState(state);
