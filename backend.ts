@@ -16,7 +16,13 @@ import {
   LEGACY_PROTECTED_ADMIN_PASSWORD_HASH,
 } from './server/localFallbackStore.js';
 import { marketEngine } from './server/marketEngine.js';
-import { adminRiskStore, isProtectedAdminUser, RiskSessionError } from './server/adminRiskStore.js';
+import {
+  adminRiskStore,
+  DEFAULT_ADMIN_MAX_LOSS,
+  isProtectedAdminUser,
+  MAX_ADMIN_DAILY_TRADES,
+  RiskSessionError,
+} from './server/adminRiskStore.js';
 
 dotenv.config({ quiet: true });
 if (!isProductionServerless() && process.env.NODE_ENV !== 'test') {
@@ -1843,7 +1849,7 @@ app.post('/api/user/risk-protection/start', requireAuth, async (req: Authenticat
     if (!isProtectedAdminUser(req.user)) {
       return res.json({ protected: false, riskState: null });
     }
-    const maxLoss = Number(req.body?.maxLoss ?? 15);
+    const maxLoss = Number(req.body?.maxLoss ?? DEFAULT_ADMIN_MAX_LOSS);
     const mode = req.body?.mode === 'real' ? 'real' : 'demo';
     if (!Number.isFinite(maxLoss) || maxLoss <= 0 || maxLoss > 1000000) {
       return res.status(400).json({ error: 'Please specify a valid positive Maximum Loss limit.' });
@@ -1926,6 +1932,27 @@ app.post('/api/user/risk-protection/config', requireAuth, async (req: Authentica
 });
 
 // 11. USER TRADES
+function getUtcDayStartMs(): number {
+  const now = new Date();
+  return Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+}
+
+async function getUserDailyTradeCount(userId: string): Promise<number> {
+  const dayStart = getUtcDayStartMs();
+  return withStoreFallback(
+    async () => {
+      const { count, error } = await getSupabaseClient()
+        .from('trades')
+        .select('id', { count: 'exact', head: true })
+        .eq('user_id', userId)
+        .gte('recorded_at', dayStart);
+      if (error) throw error;
+      return Number(count ?? 0);
+    },
+    () => localFallbackStore.countTradesSince(userId, dayStart)
+  );
+}
+
 app.get('/api/user/trades', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const trades = await withStoreFallback(
@@ -1937,7 +1964,17 @@ app.get('/api/user/trades', requireAuth, async (req: AuthenticatedRequest, res: 
       },
       () => localFallbackStore.listTradesByUser(req.user!.id, 100)
     );
-    return res.json({ trades });
+    const adminRisk = isProtectedAdminUser(req.user)
+      ? await adminRiskStore.getRiskState(req.user!)
+      : null;
+    const dailyTradesCount = adminRisk
+      ? adminRisk.dailyTradesCount
+      : await getUserDailyTradeCount(req.user!.id);
+    return res.json({
+      trades,
+      dailyTradesCount,
+      maxDailyTrades: MAX_ADMIN_DAILY_TRADES,
+    });
   } catch (error) {
     console.error('[Trades Read Error]:', error);
     return res.status(500).json({ error: 'Could not load trade history.' });
@@ -1960,12 +1997,36 @@ app.post('/api/user/trades/place', requireAuth, rateLimitMiddleware(120, 60000),
     }
 
     const executePlacement = async () => {
+      const protectedAdmin = isProtectedAdminUser(req.user);
       const gate = await adminRiskStore.validateAndReserveTradeLocked(req.user!, trade, mode);
       if (!gate.allowed) {
         return {
           status: gate.status,
-          body: { error: gate.error, code: gate.code, riskState: gate.riskState },
+          body: {
+            error: gate.error,
+            code: gate.code,
+            riskState: gate.riskState,
+            dailyTradesCount: gate.riskState.dailyTradesCount,
+            maxDailyTrades: gate.riskState.maxDailyTrades,
+          },
         };
+      }
+
+      let currentDailyCount = gate.riskState?.dailyTradesCount ?? 0;
+      if (!protectedAdmin) {
+        const existingTodayCount = await getUserDailyTradeCount(req.user!.id);
+        if (existingTodayCount >= MAX_ADMIN_DAILY_TRADES) {
+          return {
+            status: 403,
+            body: {
+              error: `Daily maximum of ${MAX_ADMIN_DAILY_TRADES} trades reached. Trading resumes tomorrow.`,
+              code: 'DAILY_TRADE_LIMIT',
+              dailyTradesCount: existingTodayCount,
+              maxDailyTrades: MAX_ADMIN_DAILY_TRADES,
+            },
+          };
+        }
+        currentDailyCount = existingTodayCount + 1;
       }
 
       try {
@@ -2097,6 +2158,8 @@ app.post('/api/user/trades/place', requireAuth, rateLimitMiddleware(120, 60000),
             trade,
             balances: result.balances,
             wallet: result.wallet,
+            dailyTradesCount: gate.riskState?.dailyTradesCount ?? currentDailyCount,
+            maxDailyTrades: MAX_ADMIN_DAILY_TRADES,
             ...(gate.riskState ? { riskState: gate.riskState } : {}),
           },
         };
@@ -2106,9 +2169,7 @@ app.post('/api/user/trades/place', requireAuth, rateLimitMiddleware(120, 60000),
       }
     };
 
-    const outcome = isProtectedAdminUser(req.user)
-      ? await adminRiskStore.withUserLock(req.user!.id, executePlacement)
-      : await executePlacement();
+    const outcome = await adminRiskStore.withUserLock(req.user!.id, executePlacement);
 
     return res.status(outcome.status).json(outcome.body);
   } catch (error) {

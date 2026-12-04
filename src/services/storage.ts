@@ -27,6 +27,7 @@ export interface PersistedBotPreferences {
   durationTicks: number;
   targetProfit: number;
   maxLoss: number;
+  riskDefaultVersion?: number;
 }
 
 export interface PersistedBotSession {
@@ -289,12 +290,22 @@ class StorageService {
       contractType: 'CALL',
       durationTicks: 5,
       targetProfit: 20,
-      maxLoss: 15,
+      maxLoss: 100,
+      riskDefaultVersion: 2,
     };
     try {
       const raw = localStorage.getItem(BOT_PREFS_KEY);
       if (raw) {
-        return { ...defaults, ...JSON.parse(raw) };
+        const parsed = JSON.parse(raw) as Partial<PersistedBotPreferences>;
+        const shouldUpgradeLegacyDefault =
+          (!parsed.riskDefaultVersion || parsed.riskDefaultVersion < 2) &&
+          Number(parsed.maxLoss) === 15;
+        return {
+          ...defaults,
+          ...parsed,
+          maxLoss: shouldUpgradeLegacyDefault ? 100 : Number(parsed.maxLoss || 100),
+          riskDefaultVersion: 2,
+        };
       }
     } catch {
       // ignore
@@ -304,10 +315,30 @@ class StorageService {
 
   public saveBotPreferences(prefs: PersistedBotPreferences): void {
     try {
-      localStorage.setItem(BOT_PREFS_KEY, JSON.stringify(prefs));
+      localStorage.setItem(
+        BOT_PREFS_KEY,
+        JSON.stringify({ ...prefs, riskDefaultVersion: 2 })
+      );
     } catch {
       // ignore
     }
+  }
+
+  public countLocalTradesToday(): number {
+    const now = new Date();
+    const dayStart = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+    const history = this.getTradeHistory();
+    const active = this.getActiveTrades();
+    const seen = new Set<string>();
+    let count = 0;
+    for (const t of [...active, ...history]) {
+      if (!t || !t.id || seen.has(t.id)) continue;
+      seen.add(t.id);
+      if (Number(t.entryTime || 0) >= dayStart) {
+        count += 1;
+      }
+    }
+    return count;
   }
 
   public getBotSessionState(): PersistedBotSession | null {

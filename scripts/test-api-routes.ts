@@ -1604,6 +1604,295 @@ async function runTests() {
     }
     console.log('✓ Live (real) account automated bot placement, settlement, balance accounting & UI readiness verified!');
 
+    // Test 19: 50 Trades/Day Limit, $100 Max Loss Default & Admin Max 3 Consecutive Losses
+    console.log('\n[Test 19] Testing 50 trades/day cap, $100 max loss default & admin 3 back-to-back loss enforcement...');
+    const t19Suffix = `${Date.now()}`.slice(-6);
+    const t19AdminId = `adm_limit50_${t19Suffix}`;
+    const t19AdminEmail = `francisgraham_cap_${t19Suffix}@example.com`;
+    const t19UserId = `usr_limit50_${t19Suffix}`;
+    const t19UserEmail = `trader_cap_${t19Suffix}@example.com`;
+    const t19Pass = 'CapLimitTest2026!';
+    const t19Salt = crypto.randomBytes(16).toString('hex');
+    const t19Hash = crypto.scryptSync(t19Pass, t19Salt, 64).toString('hex');
+
+    localFallbackStore.insertUser({
+      id: t19AdminId,
+      email: t19AdminEmail,
+      phone: `+254788${t19Suffix}`,
+      password_hash: t19Hash,
+      salt: t19Salt,
+      role: 'admin',
+      email_verified: true,
+      phone_verified: true,
+      demo_balance: 50000,
+      real_balance: 5000,
+      full_name: 'Cap Limit Admin',
+      country: 'Kenya',
+      sound_enabled: true,
+      theme: 'dark',
+      created_at: Date.now(),
+    });
+
+    localFallbackStore.insertUser({
+      id: t19UserId,
+      email: t19UserEmail,
+      phone: `+254789${t19Suffix}`,
+      password_hash: t19Hash,
+      salt: t19Salt,
+      role: 'user',
+      email_verified: true,
+      phone_verified: true,
+      demo_balance: 50000,
+      real_balance: 0,
+      full_name: 'Cap Limit Trader',
+      country: 'Kenya',
+      sound_enabled: true,
+      theme: 'dark',
+      created_at: Date.now(),
+    });
+
+    try {
+      const [admLogin19, usrLogin19] = await Promise.all([
+        fetch(`${baseUrl}/api/auth/login`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ identifier: t19AdminEmail, password: t19Pass }),
+        }),
+        fetch(`${baseUrl}/api/auth/login`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ identifier: t19UserEmail, password: t19Pass }),
+        }),
+      ]);
+      assert.strictEqual(admLogin19.status, 200);
+      assert.strictEqual(usrLogin19.status, 200);
+      const admHeaders19 = {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${(await admLogin19.json()).token}`,
+      };
+      const usrHeaders19 = {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${(await usrLogin19.json()).token}`,
+      };
+
+      // 19A: Default configuredMaxLoss is $100 and maxDailyTrades is 50
+      const initRiskRes = await fetch(`${baseUrl}/api/user/risk-protection`, { headers: admHeaders19 });
+      assert.strictEqual(initRiskRes.status, 200);
+      const initRiskJson = await initRiskRes.json();
+      assert.strictEqual(initRiskJson.riskState.configuredMaxLoss, 100, 'Default admin maxLoss must be $100');
+      assert.strictEqual(initRiskJson.riskState.maxConsecutiveLosses, 3, 'Max consecutive losses must be 3');
+      assert.strictEqual(initRiskJson.riskState.maxDailyTrades, 50, 'Max daily trades must be 50');
+      assert.strictEqual(initRiskJson.riskState.dailyTradesCount, 0);
+
+      // Starting without explicit maxLoss must also default to $100
+      const startDefaultRes = await fetch(`${baseUrl}/api/user/risk-protection/start`, {
+        method: 'POST',
+        headers: admHeaders19,
+        body: JSON.stringify({ mode: 'real' }),
+      });
+      assert.strictEqual(startDefaultRes.status, 200);
+      const startDefaultJson = await startDefaultRes.json();
+      assert.strictEqual(startDefaultJson.riskState.configuredMaxLoss, 100);
+
+      const mkTrade19 = (id: string, mode: 'demo' | 'real', stake: number) => ({
+        id,
+        symbol: 'R_100',
+        contractType: 'CALL',
+        stake,
+        payoutRate: 0.95,
+        potentialPayout: Number((stake * 1.95).toFixed(2)),
+        entryTime: Date.now(),
+        entryPrice: 1200.5,
+        status: 'active',
+        profitLoss: 0,
+        mode,
+        durationTicks: 1,
+        remainingTicks: 1,
+        ticksRecorded: [1200.5],
+      });
+
+      // 19B: Place & win 48 trades, verify failed placement rollback does NOT burn slot #49
+      for (let i = 1; i <= 48; i++) {
+        const tid = `t19_adm_${t19Suffix}_${i}`;
+        const p = await fetch(`${baseUrl}/api/user/trades/place`, {
+          method: 'POST',
+          headers: admHeaders19,
+          body: JSON.stringify({ trade: mkTrade19(tid, 'demo', 2), mode: 'demo' }),
+        });
+        assert.strictEqual(p.status, 201, `Admin trade #${i} should succeed`);
+        const s = await fetch(`${baseUrl}/api/user/trades/${encodeURIComponent(tid)}/settle`, {
+          method: 'POST',
+          headers: admHeaders19,
+          body: JSON.stringify({
+            status: 'won',
+            stake: 2,
+            profitLoss: 1.9,
+            exitPrice: 1201.0,
+            exitTime: Date.now(),
+            ticksRecorded: [1200.5, 1201.0],
+          }),
+        });
+        assert.strictEqual(s.status, 200);
+      }
+
+      // 19B: Place & win 48 trades, then #49, then verify failed placement rollback does NOT burn slot #50
+      const failRollbackRes = await fetch(`${baseUrl}/api/user/trades/place`, {
+        method: 'POST',
+        headers: admHeaders19,
+        body: JSON.stringify({ trade: mkTrade19(`t19_fail_${t19Suffix}`, 'real', 100), mode: 'real' }),
+      });
+      assert.strictEqual(failRollbackRes.status, 201); // #49 succeeds
+      await fetch(`${baseUrl}/api/user/trades/${encodeURIComponent(`t19_fail_${t19Suffix}`)}/settle`, {
+        method: 'POST',
+        headers: admHeaders19,
+        body: JSON.stringify({
+          status: 'won',
+          stake: 100,
+          profitLoss: 95,
+          exitPrice: 1201.2,
+          exitTime: Date.now(),
+          ticksRecorded: [1200.5, 1201.2],
+        }),
+      });
+
+      // Lower real_balance to $10 AFTER settling #49 so a $20 real stake hits 409 Insufficient balance & rolls back slot #50
+      localFallbackStore.updateUser(t19AdminId, { real_balance: 10 });
+      const failBalanceRes = await fetch(`${baseUrl}/api/user/trades/place`, {
+        method: 'POST',
+        headers: admHeaders19,
+        body: JSON.stringify({ trade: mkTrade19(`t19_bal_fail_${t19Suffix}`, 'real', 20), mode: 'real' }),
+      });
+      assert.strictEqual(failBalanceRes.status, 409);
+      const afterFailJson = await failBalanceRes.json();
+      assert.strictEqual(afterFailJson.riskState.dailyTradesCount, 49, 'Failed placement must roll back daily slot');
+
+      // Concurrent 50th vs 51st attempt when at 49/50: exactly 1 succeeds (201), 1 rejected (403)
+      const c50a = mkTrade19(`t19_c50a_${t19Suffix}`, 'demo', 2);
+      const c50b = mkTrade19(`t19_c50b_${t19Suffix}`, 'demo', 2);
+      const [r50a, r50b] = await Promise.all([
+        fetch(`${baseUrl}/api/user/trades/place`, {
+          method: 'POST',
+          headers: admHeaders19,
+          body: JSON.stringify({ trade: c50a, mode: 'demo' }),
+        }),
+        fetch(`${baseUrl}/api/user/trades/place`, {
+          method: 'POST',
+          headers: admHeaders19,
+          body: JSON.stringify({ trade: c50b, mode: 'demo' }),
+        }),
+      ]);
+      const pairStatuses = [r50a.status, r50b.status].sort();
+      assert.deepStrictEqual(pairStatuses, [201, 403], '50th trade succeeds (201) and 51st concurrent rejected (403)');
+
+      // Settle the 50th trade -> halts with DAILY_TRADE_LIMIT
+      const win50Id = r50a.status === 201 ? c50a.id : c50b.id;
+      const settle50 = await (await fetch(`${baseUrl}/api/user/trades/${encodeURIComponent(win50Id)}/settle`, {
+        method: 'POST',
+        headers: admHeaders19,
+        body: JSON.stringify({
+          status: 'won',
+          stake: 2,
+          profitLoss: 1.9,
+          exitPrice: 1201.0,
+          exitTime: Date.now(),
+          ticksRecorded: [1200.5, 1201.0],
+        }),
+      })).json();
+      assert.strictEqual(settle50.riskState.dailyTradesCount, 50);
+      assert.strictEqual(settle50.riskState.halted, true);
+      assert.strictEqual(settle50.riskState.haltCode, 'DAILY_TRADE_LIMIT');
+
+      // Period reset must NOT bypass the 50 trades/day cap
+      const resetAfter50 = await fetch(`${baseUrl}/api/user/risk-protection/reset-period`, {
+        method: 'POST',
+        headers: admHeaders19,
+        body: JSON.stringify({ confirmReset: true }),
+      });
+      assert.strictEqual(resetAfter50.status, 200);
+      const blockedAfterReset50 = await fetch(`${baseUrl}/api/user/trades/place`, {
+        method: 'POST',
+        headers: admHeaders19,
+        body: JSON.stringify({ trade: mkTrade19(`t19_51_${t19Suffix}`, 'demo', 2), mode: 'demo' }),
+      });
+      assert.strictEqual(blockedAfterReset50.status, 403, '51st trade same day must stay blocked even after period reset');
+
+      // Simulate next UTC day rollover -> daily count resets to 0 & admin 3-consecutive-loss check still works
+      const riskPath = path.resolve(process.cwd(), 'data', 'admin-risk.json');
+      const diskRisk = JSON.parse(fs.readFileSync(riskPath, 'utf-8'));
+      diskRisk.states[t19AdminId].dailyTradeDate = '2020-01-01';
+      fs.writeFileSync(riskPath, JSON.stringify(diskRisk, null, 2));
+      adminRiskStore.reloadFromDiskForTests();
+
+      const nextDayRiskRes = await fetch(`${baseUrl}/api/user/risk-protection`, { headers: admHeaders19 });
+      const nextDayRiskJson = await nextDayRiskRes.json();
+      assert.strictEqual(nextDayRiskJson.riskState.dailyTradesCount, 0, 'Daily trade count must reset on new UTC day');
+      assert.strictEqual(nextDayRiskJson.riskState.halted, false, 'DAILY_TRADE_LIMIT halt must clear on new UTC day');
+
+      // Lose 3 consecutive times on admin account -> 4th back-to-back trade blocked
+      for (let lossIdx = 1; lossIdx <= 3; lossIdx++) {
+        const lid = `t19_loss3_${t19Suffix}_${lossIdx}`;
+        const lp = await fetch(`${baseUrl}/api/user/trades/place`, {
+          method: 'POST',
+          headers: admHeaders19,
+          body: JSON.stringify({ trade: mkTrade19(lid, 'demo', 5), mode: 'demo' }),
+        });
+        assert.strictEqual(lp.status, 201);
+        await fetch(`${baseUrl}/api/user/trades/${encodeURIComponent(lid)}/settle`, {
+          method: 'POST',
+          headers: admHeaders19,
+          body: JSON.stringify({
+            status: 'lost',
+            stake: 5,
+            profitLoss: -5,
+            exitPrice: 1199.1,
+            exitTime: Date.now(),
+            ticksRecorded: [1200.5, 1199.1],
+          }),
+        });
+      }
+      const blocked4thLoss = await fetch(`${baseUrl}/api/user/trades/place`, {
+        method: 'POST',
+        headers: admHeaders19,
+        body: JSON.stringify({ trade: mkTrade19(`t19_loss4_${t19Suffix}`, 'demo', 5), mode: 'demo' }),
+      });
+      assert.strictEqual(blocked4thLoss.status, 403, 'Admin must not take more than 3 consecutive losses');
+
+      // 19C: Ordinary user is also capped at 50 trades/day (from separate client IP)
+      const usrHeaders19Cap = { ...usrHeaders19, 'X-Forwarded-For': '203.0.113.50' };
+      for (let ui = 1; ui <= 50; ui++) {
+        const up = await fetch(`${baseUrl}/api/user/trades/place`, {
+          method: 'POST',
+          headers: usrHeaders19Cap,
+          body: JSON.stringify({ trade: mkTrade19(`t19_usr_${t19Suffix}_${ui}`, 'demo', 1), mode: 'demo' }),
+        });
+        assert.strictEqual(up.status, 201, `Ordinary user trade #${ui} of 50 should succeed`);
+      }
+      const usrBlocked51 = await fetch(`${baseUrl}/api/user/trades/place`, {
+        method: 'POST',
+        headers: usrHeaders19Cap,
+        body: JSON.stringify({ trade: mkTrade19(`t19_usr_${t19Suffix}_51`, 'demo', 1), mode: 'demo' }),
+      });
+      assert.strictEqual(usrBlocked51.status, 403, 'Ordinary user 51st trade same day must be rejected');
+      const usrBlockedJson = await usrBlocked51.json();
+      assert.strictEqual(usrBlockedJson.code, 'DAILY_TRADE_LIMIT');
+    } finally {
+      localFallbackStore.deleteUser(t19AdminId);
+      localFallbackStore.deleteUser(t19UserId);
+      const riskPath = path.resolve(process.cwd(), 'data', 'admin-risk.json');
+      if (fs.existsSync(riskPath)) {
+        try {
+          const raw = JSON.parse(fs.readFileSync(riskPath, 'utf-8'));
+          if (raw?.states?.[t19AdminId]) {
+            delete raw.states[t19AdminId];
+            fs.writeFileSync(riskPath, JSON.stringify(raw, null, 2));
+          }
+        } catch {
+          // ignore cleanup failure
+        }
+      }
+    }
+    console.log('✓ 50 trades/day limit, $100 default Max Loss & admin 3 back-to-back loss enforcement verified!');
+
     console.log('\n========================================');
     console.log('All API, Auth, Risk Protection & UI tests PASSED!');
     console.log('========================================\n');

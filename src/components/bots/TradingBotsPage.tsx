@@ -50,7 +50,7 @@ export const TradingBotsPage: React.FC<TradingBotsPageProps> = ({
   const [baseStake, setBaseStake] = useState<number>(10);
   const [durationTicks, setDurationTicks] = useState<number>(5);
   const [takeProfit, setTakeProfit] = useState<number>(50);
-  const [stopLoss, setStopLoss] = useState<number>(30);
+  const [stopLoss, setStopLoss] = useState<number>(100);
   const [maxLosses, setMaxLosses] = useState<number>(3);
   const [cooldownSeconds, setCooldownSeconds] = useState<number>(4);
   const [useMartingale, setUseMartingale] = useState<boolean>(false);
@@ -95,6 +95,10 @@ export const TradingBotsPage: React.FC<TradingBotsPageProps> = ({
     }
 
     // Risk checks
+    if (tradesExecuted >= 50) {
+      stopBot('Daily maximum of 50 trades reached. Trading resumes tomorrow.');
+      return;
+    }
     if (sessionProfit >= takeProfit) {
       stopBot('Take Profit Target Reached');
       return;

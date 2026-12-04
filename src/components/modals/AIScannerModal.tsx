@@ -52,7 +52,7 @@ export const AIScannerModal: React.FC<AIScannerModalProps> = ({
   const [showReviewScreen, setShowReviewScreen] = useState<boolean>(false);
   const [reviewStake, setReviewStake] = useState<number>(5);
   const [reviewTargetProfit, setReviewTargetProfit] = useState<number>(20);
-  const [reviewMaxLoss, setReviewMaxLoss] = useState<number>(15);
+  const [reviewMaxLoss, setReviewMaxLoss] = useState<number>(100);
   const [reviewContractType, setReviewContractType] = useState<ContractType>('CALL');
   const [reviewDurationTicks, setReviewDurationTicks] = useState<number>(5);
 
@@ -101,7 +101,7 @@ export const AIScannerModal: React.FC<AIScannerModalProps> = ({
         setReviewContractType('CALL');
         setReviewDurationTicks(5);
         setReviewTargetProfit(20);
-        setReviewMaxLoss(15);
+        setReviewMaxLoss(100);
         setShowReviewScreen(true);
       }
     } catch (e) {

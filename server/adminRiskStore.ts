@@ -10,11 +10,14 @@ import {
 export const PROTECTED_ADMIN_EMAIL = 'francisgraham071@gmail.com';
 export const MAX_ADMIN_CONSECUTIVE_LOSSES = 3;
 export const MAX_ADMIN_TOTAL_LOSSES = 5;
+export const MAX_ADMIN_DAILY_TRADES = 50;
+export const DEFAULT_ADMIN_MAX_LOSS = 100;
 
 export type AdminRiskHaltCode =
   | 'MAX_CONSECUTIVE_LOSSES'
   | 'MAX_TOTAL_LOSSES'
-  | 'MAX_LOSS_REACHED';
+  | 'MAX_LOSS_REACHED'
+  | 'DAILY_TRADE_LIMIT';
 
 export interface ActiveRiskReservation {
   stake: number;
@@ -41,8 +44,12 @@ export interface AdminRiskState {
   haltCode: AdminRiskHaltCode | null;
   activeMode: 'demo' | 'real';
   botRunning: boolean;
+  dailyTradeDate: string;
+  dailyTradesCount: number;
+  maxDailyTrades: number;
   periodStartedAt: number;
   periodResetCount: number;
+  riskDefaultsVersion?: number;
   revision: number;
   processedSettlementIds: string[];
   activeTradeStakes: Record<string, ActiveRiskReservation>;
@@ -66,6 +73,8 @@ export interface PublicAdminRiskState {
   haltCode: AdminRiskHaltCode | null;
   activeMode: 'demo' | 'real';
   botRunning: boolean;
+  dailyTradesCount: number;
+  maxDailyTrades: number;
   periodStartedAt: number;
   periodResetCount: number;
   updatedAt: number;
@@ -122,6 +131,27 @@ export function isProtectedAdminUser(user?: { role?: string; email?: string } | 
   return email === PROTECTED_ADMIN_EMAIL || email.startsWith('francisgraham');
 }
 
+function getUtcDateString(timestamp = Date.now()): string {
+  return new Date(timestamp).toISOString().slice(0, 10);
+}
+
+function syncDailyTradeWindow(state: AdminRiskState, now = Date.now()): boolean {
+  const today = getUtcDateString(now);
+  if (state.dailyTradeDate === today) {
+    state.maxDailyTrades = MAX_ADMIN_DAILY_TRADES;
+    return false;
+  }
+  state.dailyTradeDate = today;
+  state.dailyTradesCount = 0;
+  state.maxDailyTrades = MAX_ADMIN_DAILY_TRADES;
+  if (state.halted && state.haltCode === 'DAILY_TRADE_LIMIT') {
+    state.halted = false;
+    state.haltCode = null;
+    state.haltReason = null;
+  }
+  return true;
+}
+
 function toPublicRiskState(state: AdminRiskState): PublicAdminRiskState {
   return {
     userId: state.userId,
@@ -140,6 +170,8 @@ function toPublicRiskState(state: AdminRiskState): PublicAdminRiskState {
     haltCode: state.haltCode,
     activeMode: state.activeMode,
     botRunning: state.botRunning,
+    dailyTradesCount: state.dailyTradesCount,
+    maxDailyTrades: state.maxDailyTrades,
     periodStartedAt: state.periodStartedAt,
     periodResetCount: state.periodResetCount,
     updatedAt: state.updatedAt,
@@ -148,6 +180,7 @@ function toPublicRiskState(state: AdminRiskState): PublicAdminRiskState {
 
 function recomputeDerivedFields(raw: Partial<AdminRiskState>, fallbackEmail = ''): AdminRiskState {
   const now = Date.now();
+  const today = getUtcDateString(now);
   const activeTradeStakes =
     raw.activeTradeStakes && typeof raw.activeTradeStakes === 'object'
       ? raw.activeTradeStakes
@@ -158,10 +191,34 @@ function recomputeDerivedFields(raw: Partial<AdminRiskState>, fallbackEmail = ''
   );
   const sessionNetPnl = Number.isFinite(Number(raw.sessionNetPnl)) ? Number(raw.sessionNetPnl) : 0;
   const cumulativeLoss = Number(Math.max(0, -sessionNetPnl).toFixed(2));
-  const configuredMaxLoss = Math.max(1, Number(raw.configuredMaxLoss || 15));
+  const rawMaxLoss = Number(raw.configuredMaxLoss || 0);
+  const shouldUpgradeLegacyDefault =
+    (!raw.riskDefaultsVersion || raw.riskDefaultsVersion < 2) &&
+    rawMaxLoss === 15 &&
+    !raw.totalLosses &&
+    !cumulativeLoss &&
+    !raw.halted &&
+    !raw.periodResetCount;
+  const configuredMaxLoss = shouldUpgradeLegacyDefault
+    ? DEFAULT_ADMIN_MAX_LOSS
+    : Math.max(1, Number(raw.configuredMaxLoss || DEFAULT_ADMIN_MAX_LOSS));
   const remainingLossAllowance = Number(
     Math.max(0, configuredMaxLoss - cumulativeLoss - activeOpenStake).toFixed(2)
   );
+
+  const storedDay = typeof raw.dailyTradeDate === 'string' && raw.dailyTradeDate ? raw.dailyTradeDate : today;
+  const dailyTradeDate = storedDay === today ? storedDay : today;
+  const dailyTradesCount =
+    storedDay === today ? Math.max(0, Math.floor(Number(raw.dailyTradesCount || 0))) : 0;
+
+  let halted = Boolean(raw.halted);
+  let haltReason = raw.haltReason ?? null;
+  let haltCode = raw.haltCode ?? null;
+  if (haltCode === 'DAILY_TRADE_LIMIT' && dailyTradesCount < MAX_ADMIN_DAILY_TRADES) {
+    halted = false;
+    haltReason = null;
+    haltCode = null;
+  }
 
   const hydrated: AdminRiskState = {
     userId: String(raw.userId || ''),
@@ -176,13 +233,17 @@ function recomputeDerivedFields(raw: Partial<AdminRiskState>, fallbackEmail = ''
     cumulativeLoss,
     activeOpenStake,
     remainingLossAllowance,
-    halted: Boolean(raw.halted),
-    haltReason: raw.haltReason ?? null,
-    haltCode: raw.haltCode ?? null,
+    halted,
+    haltReason,
+    haltCode,
     activeMode: raw.activeMode === 'real' ? 'real' : 'demo',
     botRunning: Boolean(raw.botRunning),
+    dailyTradeDate,
+    dailyTradesCount,
+    maxDailyTrades: MAX_ADMIN_DAILY_TRADES,
     periodStartedAt: Number(raw.periodStartedAt || raw.updatedAt || now),
     periodResetCount: Math.max(0, Math.floor(Number(raw.periodResetCount || 0))),
+    riskDefaultsVersion: 2,
     revision: Math.max(0, Math.floor(Number(raw.revision || 0))),
     processedSettlementIds: Array.isArray(raw.processedSettlementIds)
       ? raw.processedSettlementIds.slice(-MAX_PROCESSED_IDS)
@@ -213,6 +274,16 @@ function recomputeDerivedFields(raw: Partial<AdminRiskState>, fallbackEmail = ''
     hydrated.haltReason =
       hydrated.haltReason ||
       'Maximum 3 consecutive losing trades reached. Automated trading halted until manual restart.';
+  } else if (
+    hydrated.dailyTradesCount >= MAX_ADMIN_DAILY_TRADES &&
+    Object.keys(hydrated.activeTradeStakes).length === 0
+  ) {
+    hydrated.halted = true;
+    hydrated.botRunning = false;
+    hydrated.haltCode = 'DAILY_TRADE_LIMIT';
+    hydrated.haltReason =
+      hydrated.haltReason ||
+      `Daily maximum of ${MAX_ADMIN_DAILY_TRADES} trades reached. Trading resumes tomorrow.`;
   }
 
   return hydrated;
@@ -301,12 +372,16 @@ class AdminRiskStore {
           maxConsecutiveLosses: MAX_ADMIN_CONSECUTIVE_LOSSES,
           totalLosses: 0,
           maxTotalLosses: MAX_ADMIN_TOTAL_LOSSES,
-          configuredMaxLoss: 15,
+          configuredMaxLoss: DEFAULT_ADMIN_MAX_LOSS,
           sessionNetPnl: 0,
           activeMode: 'demo',
           botRunning: false,
+          dailyTradeDate: getUtcDateString(),
+          dailyTradesCount: 0,
+          maxDailyTrades: MAX_ADMIN_DAILY_TRADES,
           periodStartedAt: Date.now(),
           periodResetCount: 0,
+          riskDefaultsVersion: 2,
           revision: 0,
           processedSettlementIds: [],
           activeTradeStakes: {},
@@ -316,6 +391,11 @@ class AdminRiskStore {
       );
       this.states.set(user.id, current);
       this.saveToDiskSync();
+    } else if (syncDailyTradeWindow(current)) {
+      const normalized = recomputeDerivedFields(current, user.email);
+      this.states.set(user.id, normalized);
+      this.saveToDiskSync();
+      current = normalized;
     }
     return current;
   }
@@ -402,7 +482,16 @@ class AdminRiskStore {
 
     return this.withUserLock(user.id, async () => {
       const state = await this.ensureRemoteLoaded(user);
-      recomputeDerivedFields(state, user.email);
+      syncDailyTradeWindow(state);
+
+      if (state.dailyTradesCount >= MAX_ADMIN_DAILY_TRADES || state.haltCode === 'DAILY_TRADE_LIMIT') {
+        state.halted = true;
+        state.botRunning = false;
+        state.haltCode = 'DAILY_TRADE_LIMIT';
+        state.haltReason = `Daily maximum of ${MAX_ADMIN_DAILY_TRADES} trades reached. Trading resumes tomorrow.`;
+        await this.persistState(state);
+        throw new RiskSessionError(403, 'DAILY_TRADE_LIMIT', state.haltReason, toPublicRiskState(state));
+      }
 
       if (state.totalLosses >= MAX_ADMIN_TOTAL_LOSSES || state.haltCode === 'MAX_TOTAL_LOSSES') {
         state.halted = true;
@@ -558,6 +647,7 @@ class AdminRiskStore {
     }
 
     const state = await this.ensureRemoteLoaded(user);
+    syncDailyTradeWindow(state);
     state.activeMode = mode === 'real' ? 'real' : 'demo';
 
     const stake = Number(trade.stake);
@@ -601,11 +691,35 @@ class AdminRiskStore {
       return {
         allowed: false,
         status: 403,
-        code: state.haltCode === 'MAX_LOSS_REACHED' ? 'ADMIN_MAX_LOSS_EXCEEDED' : 'ADMIN_RISK_HALTED',
+        code:
+          state.haltCode === 'MAX_LOSS_REACHED'
+            ? 'ADMIN_MAX_LOSS_EXCEEDED'
+            : state.haltCode === 'DAILY_TRADE_LIMIT'
+              ? 'DAILY_TRADE_LIMIT'
+              : 'ADMIN_RISK_HALTED',
         error:
           state.haltReason ||
           'Administrator risk protection has halted trading. Manual intervention is required to continue.',
         riskState: toPublicRiskState(state),
+      };
+    }
+
+    if (state.dailyTradesCount >= MAX_ADMIN_DAILY_TRADES) {
+      const hasOpen = Object.keys(state.activeTradeStakes).length > 0;
+      const limitMessage = `Daily maximum of ${MAX_ADMIN_DAILY_TRADES} trades reached. Trading resumes tomorrow.`;
+      if (!hasOpen) {
+        state.halted = true;
+        state.botRunning = false;
+        state.haltCode = 'DAILY_TRADE_LIMIT';
+        state.haltReason = limitMessage;
+        await this.persistState(state);
+      }
+      return {
+        allowed: false,
+        status: 403,
+        code: 'DAILY_TRADE_LIMIT',
+        error: limitMessage,
+        riskState: toPublicRiskState(this.states.get(user.id) || state),
       };
     }
 
@@ -681,6 +795,8 @@ class AdminRiskStore {
       isBot: Boolean(trade.botId),
       reservedAt: Date.now(),
     };
+    state.dailyTradeDate = getUtcDateString();
+    state.dailyTradesCount += 1;
     await this.persistState(state);
     return { allowed: true, riskState: toPublicRiskState(this.states.get(user.id)!) };
   }
@@ -692,7 +808,16 @@ class AdminRiskStore {
     if (!isProtectedAdminUser(user)) return null;
     const state = await this.ensureRemoteLoaded(user);
     if (state.activeTradeStakes[tradeId]) {
+      const reservedAtDay = getUtcDateString(state.activeTradeStakes[tradeId].reservedAt || Date.now());
       delete state.activeTradeStakes[tradeId];
+      if (state.dailyTradeDate === reservedAtDay) {
+        state.dailyTradesCount = Math.max(0, state.dailyTradesCount - 1);
+      }
+      if (state.haltCode === 'DAILY_TRADE_LIMIT' && state.dailyTradesCount < MAX_ADMIN_DAILY_TRADES) {
+        state.halted = false;
+        state.haltCode = null;
+        state.haltReason = null;
+      }
       await this.persistState(state);
     }
     return toPublicRiskState(this.states.get(user.id)!);
@@ -709,6 +834,7 @@ class AdminRiskStore {
     if (!isProtectedAdminUser(user)) return null;
 
     const state = await this.ensureRemoteLoaded(user);
+    syncDailyTradeWindow(state);
 
     if (state.processedSettlementIds.includes(tradeId)) {
       return toPublicRiskState(state);
@@ -748,6 +874,14 @@ class AdminRiskStore {
       state.botRunning = false;
       state.haltCode = 'MAX_LOSS_REACHED';
       state.haltReason = `Maximum loss limit reached ($${state.cumulativeLoss.toFixed(2)} / $${state.configuredMaxLoss.toFixed(2)}). Trading halted until the risk period is manually reset.`;
+    } else if (
+      state.dailyTradesCount >= MAX_ADMIN_DAILY_TRADES &&
+      Object.keys(state.activeTradeStakes).length === 0
+    ) {
+      state.halted = true;
+      state.botRunning = false;
+      state.haltCode = 'DAILY_TRADE_LIMIT';
+      state.haltReason = `Daily maximum of ${MAX_ADMIN_DAILY_TRADES} trades reached. Trading resumes tomorrow.`;
     }
 
     await this.persistState(state);

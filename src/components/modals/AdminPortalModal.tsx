@@ -760,11 +760,17 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                       {resettingPeriod ? 'Resetting...' : 'Reset Risk Period'}
                     </button>
                   </div>
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs font-mono">
+                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs font-mono">
                     <div className="p-2.5 rounded-lg bg-slate-950 border border-slate-800">
                       <span className="text-[10px] text-slate-500 block">Consecutive Losses</span>
                       <span className="font-bold text-slate-100">
                         {riskState.consecutiveLosses} / {riskState.maxConsecutiveLosses}
+                      </span>
+                    </div>
+                    <div className="p-2.5 rounded-lg bg-slate-950 border border-slate-800">
+                      <span className="text-[10px] text-slate-500 block">Daily Trades</span>
+                      <span className="font-bold text-slate-100">
+                        {riskState.dailyTradesCount ?? 0} / {riskState.maxDailyTrades ?? 50}
                       </span>
                     </div>
                     <div className="p-2.5 rounded-lg bg-slate-950 border border-slate-800">

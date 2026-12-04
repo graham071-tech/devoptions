@@ -341,6 +341,14 @@ export const localFallbackStore = {
     saveDb(db);
   },
 
+  countTradesSince(userId: string, sinceMs: number): number {
+    return getDb().trades.filter(
+      (t) =>
+        t.user_id === userId &&
+        Number(t.trade_data?.recordedAt ?? t.trade_data?.entryTime ?? t.recorded_at ?? 0) >= sinceMs
+    ).length;
+  },
+
   placeSimulatedTrade(
     userId: string,
     trade: any,

@@ -164,6 +164,13 @@ export const SimpleBotPanel: React.FC<SimpleBotPanelProps> = ({
         adminRiskState.haltCode === 'MAX_LOSS_REACHED')
   );
 
+  const hasDailyTradeLimit = Boolean(
+    adminRiskState?.enabled
+      ? adminRiskState.dailyTradesCount >= (adminRiskState.maxDailyTrades || 50) ||
+          adminRiskState.haltCode === 'DAILY_TRADE_LIMIT'
+      : !authClient.isAuthenticated() && storage.countLocalTradesToday() >= 50
+  );
+
   const handleConfirmPeriodReset = async () => {
     if (!onResetRiskPeriod || resettingPeriod) return;
     setResettingPeriod(true);
@@ -183,6 +190,10 @@ export const SimpleBotPanel: React.FC<SimpleBotPanelProps> = ({
 
     if (tradingMode === 'real' && !authClient.isAuthenticated()) {
       setValidationError('Please sign in to run the automated bot on your Real account.');
+      return;
+    }
+    if (hasDailyTradeLimit) {
+      setValidationError('Daily maximum of 50 trades reached. Trading resumes tomorrow.');
       return;
     }
     if (adminRiskState?.enabled) {
@@ -233,6 +244,10 @@ export const SimpleBotPanel: React.FC<SimpleBotPanelProps> = ({
 
   const handleManualClick = (type: ContractType) => {
     setValidationError('');
+    if (hasDailyTradeLimit) {
+      setValidationError('Daily maximum of 50 trades reached. Trading resumes tomorrow.');
+      return;
+    }
     if (adminRiskState?.enabled) {
       if (adminRiskState.halted) {
         setValidationError(
@@ -674,11 +689,17 @@ export const SimpleBotPanel: React.FC<SimpleBotPanelProps> = ({
             </span>
           </div>
 
-          <div className="grid grid-cols-3 gap-1 text-[9px] tabular-nums">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-1 text-[9px] tabular-nums">
             <div className="px-1.5 py-1 rounded bg-slate-900/90 border border-slate-800">
               <span className="text-slate-500 block">Streak</span>
               <span className="font-semibold text-slate-100">
                 {adminRiskState.consecutiveLosses}/{adminRiskState.maxConsecutiveLosses}
+              </span>
+            </div>
+            <div className="px-1.5 py-1 rounded bg-slate-900/90 border border-slate-800">
+              <span className="text-slate-500 block">Daily Trades</span>
+              <span className="font-semibold text-slate-100">
+                {adminRiskState.dailyTradesCount ?? 0}/{adminRiskState.maxDailyTrades ?? 50}
               </span>
             </div>
             <div className="px-1.5 py-1 rounded bg-slate-900/90 border border-slate-800">

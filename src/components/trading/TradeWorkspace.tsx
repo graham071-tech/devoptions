@@ -294,18 +294,21 @@ export const TradeWorkspace: React.FC<TradeWorkspaceProps> = ({
       return;
     }
 
-    // 2.5 Protected Administrator Risk-Limit Enforcement
+    // 2.5 Protected Administrator & Daily Trade Limit Enforcement
     const rs = adminRiskRef.current;
     if (rs && rs.enabled) {
       if (
         rs.halted ||
+        rs.dailyTradesCount >= (rs.maxDailyTrades || 50) ||
         rs.totalLosses >= rs.maxTotalLosses ||
         rs.consecutiveLosses >= rs.maxConsecutiveLosses ||
         rs.cumulativeLoss >= rs.configuredMaxLoss
       ) {
         const msg =
-          rs.haltReason ||
-          'Administrator risk protection halted automated trading. Manual intervention is required to continue.';
+          rs.dailyTradesCount >= (rs.maxDailyTrades || 50)
+            ? `Daily maximum of ${rs.maxDailyTrades || 50} trades reached. Trading resumes tomorrow.`
+            : rs.haltReason ||
+              'Administrator risk protection halted automated trading. Manual intervention is required to continue.';
         botStatusRef.current = 'stopped';
         setBotStatus('stopped');
         setBotPhase('HALTED');
@@ -321,6 +324,14 @@ export const TradeWorkspace: React.FC<TradeWorkspaceProps> = ({
         showToast('error', 'Max Loss Protection Triggered', msg);
         return;
       }
+    } else if (!authClient.isAuthenticated() && storage.countLocalTradesToday() >= 50) {
+      const msg = 'Daily maximum of 50 trades reached. Trading resumes tomorrow.';
+      botStatusRef.current = 'stopped';
+      setBotStatus('stopped');
+      setBotPhase('HALTED');
+      setStopReason(msg);
+      showToast('error', 'Daily Limit Reached', msg);
+      return;
     }
 
     // 3. Technical analysis on live buffer
@@ -647,6 +658,15 @@ export const TradeWorkspace: React.FC<TradeWorkspaceProps> = ({
     const durationTicks = durationOverride ?? 5;
     const availableBalance =
       tradingMode === 'demo' ? profile.demoBalance : profile.realBalance;
+
+    if (!authClient.isAuthenticated() && storage.countLocalTradesToday() >= 50) {
+      showToast(
+        'error',
+        'Daily Limit Reached',
+        'Daily maximum of 50 trades reached. Trading resumes tomorrow.'
+      );
+      return;
+    }
 
     if (availableBalance < stake) {
       showToast(

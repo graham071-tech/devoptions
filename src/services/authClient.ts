@@ -104,9 +104,16 @@ export interface AdminRiskState {
   remainingLossAllowance: number;
   halted: boolean;
   haltReason: string | null;
-  haltCode: 'MAX_CONSECUTIVE_LOSSES' | 'MAX_TOTAL_LOSSES' | 'MAX_LOSS_REACHED' | null;
+  haltCode:
+    | 'MAX_CONSECUTIVE_LOSSES'
+    | 'MAX_TOTAL_LOSSES'
+    | 'MAX_LOSS_REACHED'
+    | 'DAILY_TRADE_LIMIT'
+    | null;
   activeMode: 'demo' | 'real';
   botRunning: boolean;
+  dailyTradesCount: number;
+  maxDailyTrades: number;
   periodStartedAt: number;
   periodResetCount: number;
   updatedAt: number;
