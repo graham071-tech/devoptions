@@ -3,6 +3,7 @@ import { BotAutomationState, ContractType, Market, PageId, Strategy, Tick, Trade
 import { SYNTHETIC_MARKETS } from '../../data/syntheticMarkets';
 import { derivWsService } from '../../services/derivWs';
 import { storage } from '../../services/storage';
+import { authClient } from '../../services/authClient';
 import { audioEffects } from '../../services/audioEffects';
 import { extractLastDigit } from '../../utils/indicators';
 import { useToast } from '../common/ToastNotification';
@@ -177,10 +178,15 @@ export const TradingBotsPage: React.FC<TradingBotsPageProps> = ({
         }
       }
 
-      // Update Demo Balance
+      // Update Demo or Real Balance
       if (tradingMode === 'demo') {
         const newBal = Number((profile.demoBalance + pnl).toFixed(2));
         const updated = { ...profile, demoBalance: Math.max(0, newBal) };
+        storage.saveUserProfile(updated);
+        onUpdateProfile(updated);
+      } else {
+        const newBal = Number((profile.realBalance + pnl).toFixed(2));
+        const updated = { ...profile, realBalance: Math.max(0, newBal) };
         storage.saveUserProfile(updated);
         onUpdateProfile(updated);
       }
@@ -188,14 +194,19 @@ export const TradingBotsPage: React.FC<TradingBotsPageProps> = ({
   };
 
   const startBot = () => {
-    if (tradingMode === 'real') {
-      showToast('error', 'Safety Guard', 'Automated bots are restricted to Demo mode for protection.');
+    if (tradingMode === 'real' && !authClient.isAuthenticated()) {
+      showToast('error', 'Sign In Required', 'Please sign in before running automated bots on your Real account.');
+      return;
+    }
+    const availableBalance = tradingMode === 'demo' ? profile.demoBalance : profile.realBalance;
+    if (availableBalance < baseStake) {
+      showToast('error', 'Insufficient Balance', `Available ${tradingMode.toUpperCase()} balance ($${availableBalance.toFixed(2)}) cannot cover $${baseStake}.`);
       return;
     }
     setBotStatus('running');
     setStopReason('');
     setCurrentStake(baseStake);
-    addLog(`Bot Runner Initialized in DEMO Mode (${botPreset.toUpperCase()})`, 'info');
+    addLog(`Bot Runner Initialized in ${tradingMode.toUpperCase()} Mode (${botPreset.toUpperCase()})`, 'info');
     audioEffects.playTradePlaced();
     showToast('success', 'Bot Started', 'Automated runner is actively monitoring market ticks.');
   };

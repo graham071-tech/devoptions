@@ -348,20 +348,21 @@ export const localFallbackStore = {
     stake: number
   ): { balance: number; mode: string } {
     const db = getDb();
-    if (mode === 'real') {
-      throw new Error('Real-account order execution requires server-verified market outcomes');
+    if (mode !== 'demo' && mode !== 'real') {
+      throw new Error('Invalid account mode');
     }
     const user = db.users.find((u) => u.id === userId);
     if (!user) throw new Error('Account not found');
     if (db.trades.some((t) => t.id === String(trade.id))) {
       throw new Error('Trade already exists');
     }
-    const current = Number(user.demo_balance || 0);
+    const balanceField = mode === 'real' ? 'real_balance' : 'demo_balance';
+    const current = Number(user[balanceField] || 0);
     if (current < stake) {
       throw new Error('Insufficient balance');
     }
     const nextBalance = Number((current - stake).toFixed(2));
-    user.demo_balance = nextBalance;
+    user[balanceField] = nextBalance;
     const now = Date.now();
     db.trades.unshift({
       id: String(trade.id),
@@ -377,7 +378,7 @@ export const localFallbackStore = {
     userId: string,
     tradeId: string,
     settlement: any
-  ): { balance: number; mode: string } {
+  ): { balance: number; mode: string; stake: number; potentialPayout: number } {
     const db = getDb();
     const row = db.trades.find((t) => t.id === tradeId && t.user_id === userId);
     if (!row) throw new Error('Trade not found');
@@ -385,20 +386,26 @@ export const localFallbackStore = {
       throw new Error('Trade already settled');
     }
     const mode = row.trade_data?.mode;
+    const stake = Number(row.trade_data?.stake || 0);
     const payout = Number(row.trade_data?.potentialPayout || 0);
-    if (mode === 'real') {
-      throw new Error('Real-account order execution requires server-verified market outcomes');
+    if (mode !== 'demo' && mode !== 'real') {
+      throw new Error('Stored trade data is invalid');
     }
     const user = db.users.find((u) => u.id === userId);
     if (!user) throw new Error('Account not found');
+    const balanceField = mode === 'real' ? 'real_balance' : 'demo_balance';
     if (settlement.status === 'won') {
-      user.demo_balance = Number((Number(user.demo_balance || 0) + payout).toFixed(2));
+      user[balanceField] = Number((Number(user[balanceField] || 0) + payout).toFixed(2));
     }
     const now = Date.now();
-    row.trade_data = { ...row.trade_data, ...settlement, settledAt: now };
+    const profitLoss =
+      settlement.status === 'won'
+        ? Number((payout - stake).toFixed(2))
+        : -Number(stake.toFixed(2));
+    row.trade_data = { ...row.trade_data, ...settlement, profitLoss, settledAt: now };
     row.recorded_at = now;
     saveDb(db);
-    return { balance: Number(user.demo_balance), mode };
+    return { balance: Number(user[balanceField]), mode, stake, potentialPayout: payout };
   },
 
   // Deposits

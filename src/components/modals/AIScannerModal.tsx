@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { ContractType, Market } from '../../types/trading';
 import { marketScanner, MarketScanResult } from '../../services/marketScanner';
+import { authClient } from '../../services/authClient';
 import { BotConfig } from '../trading/SimpleBotPanel';
 import { useToast } from '../common/ToastNotification';
 import {
@@ -23,7 +24,7 @@ interface AIScannerModalProps {
   isOpen: boolean;
   onClose: () => void;
   onSelectMarket: (market: Market) => void;
-  onPrepareBotConfig: (config: BotConfig, market: Market) => void;
+  onPrepareBotConfig: (config: BotConfig, market: Market) => Promise<boolean> | boolean;
   currentMarket: Market;
   tradingMode: 'demo' | 'real';
   availableBalance: number;
@@ -109,8 +110,24 @@ export const AIScannerModal: React.FC<AIScannerModalProps> = ({
     }
   };
 
-  const handleConfirmAndStartBot = () => {
+  const handleConfirmAndStartBot = async () => {
     if (!selectedResult) return;
+
+    if (tradingMode === 'real' && !authClient.isAuthenticated()) {
+      showToast('error', 'Sign In Required', 'Please sign in before running automated trades on your Real account.');
+      return;
+    }
+
+    const minStake = selectedResult.market.minStake || 1;
+    if (!Number.isFinite(reviewStake) || reviewStake < minStake) {
+      showToast('error', 'Invalid Stake', `Minimum stake for ${selectedResult.market.displayName} is $${minStake.toFixed(2)}.`);
+      return;
+    }
+
+    if (!Number.isFinite(reviewTargetProfit) || reviewTargetProfit <= 0 || !Number.isFinite(reviewMaxLoss) || reviewMaxLoss <= 0) {
+      showToast('error', 'Invalid Limits', 'Target Profit and Max Loss limits must be positive amounts.');
+      return;
+    }
 
     if (reviewStake > availableBalance) {
       showToast('error', 'Insufficient Funds', `Stake ($${reviewStake}) exceeds available balance ($${availableBalance.toFixed(2)}).`);
@@ -125,14 +142,11 @@ export const AIScannerModal: React.FC<AIScannerModalProps> = ({
       durationTicks: reviewDurationTicks,
     };
 
-    onPrepareBotConfig(config, selectedResult.market);
-    onClose();
-    setShowReviewScreen(false);
-    showToast(
-      'success',
-      'Bot Configured & Started',
-      `Target: +$${reviewTargetProfit} | Loss Limit: -$${reviewMaxLoss}`
-    );
+    const started = await onPrepareBotConfig(config, selectedResult.market);
+    if (started !== false) {
+      onClose();
+      setShowReviewScreen(false);
+    }
   };
 
   return (

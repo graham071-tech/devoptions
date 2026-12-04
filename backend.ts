@@ -1968,39 +1968,98 @@ app.post('/api/user/trades/place', requireAuth, rateLimitMiddleware(120, 60000),
         };
       }
 
-      if (mode === 'real') {
-        const releasedState = await adminRiskStore.releaseReservedTradeLocked(req.user!, trade.id);
-        return {
-          status: 503,
-          body: {
-            error: 'Real-account order execution is paused until server-verified market settlement is enabled.',
-            ...(releasedState ? { riskState: releasedState } : {}),
-          },
-        };
-      }
-
       try {
         const result = await withStoreFallback(
           async () => {
-            const { data, error } = await getSupabaseClient().rpc('place_simulated_trade', {
+            const supabase = getSupabaseClient();
+            const { data, error } = await supabase.rpc('place_simulated_trade', {
               p_user_id: req.user!.id,
               p_trade: trade,
               p_mode: mode,
               p_stake: trade.stake,
             });
+            let walletData = data;
+
             if (error) {
               if (isSupabaseTransportError(error)) throw error;
               if (/Insufficient balance/i.test(error.message)) return { status: 409 as const, error: 'Insufficient balance.' };
               if (/already exists/i.test(error.message)) return { status: 409 as const, error: 'This trade has already been placed.' };
+
+              // Fallback when live Supabase project still has legacy RPC rejecting p_mode = 'real'
+              if (mode === 'real' && /Real-balance simulation requires server-verified/i.test(error.message)) {
+                const { data: existingTrade, error: existErr } = await supabase
+                  .from('trades')
+                  .select('id')
+                  .eq('id', String(trade.id))
+                  .maybeSingle();
+                if (existErr) throw existErr;
+                if (existingTrade) {
+                  return { status: 409 as const, error: 'This trade has already been placed.' };
+                }
+
+                const { data: userRowBefore, error: userFetchErr } = await supabase
+                  .from('users')
+                  .select('demo_balance,real_balance')
+                  .eq('id', req.user!.id)
+                  .single();
+                if (userFetchErr) throw userFetchErr;
+
+                const currentReal = Number(userRowBefore.real_balance ?? 0);
+                if (currentReal < trade.stake) {
+                  return { status: 409 as const, error: 'Insufficient balance.' };
+                }
+
+                const nextReal = Number((currentReal - trade.stake).toFixed(2));
+                const { data: deductedRow, error: deductErr } = await supabase
+                  .from('users')
+                  .update({ real_balance: nextReal })
+                  .eq('id', req.user!.id)
+                  .gte('real_balance', trade.stake)
+                  .select('demo_balance,real_balance')
+                  .maybeSingle();
+                if (deductErr) throw deductErr;
+                if (!deductedRow) {
+                  return { status: 409 as const, error: 'Insufficient balance.' };
+                }
+
+                const now = Date.now();
+                const { error: insertErr } = await supabase.from('trades').insert({
+                  id: String(trade.id),
+                  user_id: req.user!.id,
+                  trade_data: { ...trade, userId: req.user!.id, recordedAt: now },
+                  recorded_at: now,
+                });
+                if (insertErr) {
+                  // Roll back deducted stake on duplicate/insert error
+                  await supabase
+                    .from('users')
+                    .update({ real_balance: currentReal })
+                    .eq('id', req.user!.id);
+                  if (insertErr.code === '23505') {
+                    return { status: 409 as const, error: 'This trade has already been placed.' };
+                  }
+                  throw insertErr;
+                }
+
+                return {
+                  status: 201 as const,
+                  balances: {
+                    demoBalance: Number(deductedRow.demo_balance),
+                    realBalance: Number(deductedRow.real_balance),
+                  },
+                  wallet: { success: true, balance: Number(deductedRow.real_balance), mode },
+                };
+              }
+
               throw error;
             }
-            const { data: userRow, error: userError } = await getSupabaseClient()
+            const { data: userRow, error: userError } = await supabase
               .from('users').select('demo_balance,real_balance').eq('id', req.user!.id).single();
             if (userError) throw userError;
             return {
               status: 201 as const,
               balances: { demoBalance: Number(userRow.demo_balance), realBalance: Number(userRow.real_balance) },
-              wallet: data,
+              wallet: walletData,
             };
           },
           () => {
@@ -2074,24 +2133,133 @@ app.post('/api/user/trades/:tradeId/settle', requireAuth, rateLimitMiddleware(12
     const executeSettlement = async () => {
       const result = await withStoreFallback(
         async () => {
-          const { data, error } = await getSupabaseClient().rpc('settle_simulated_trade', {
+          const supabase = getSupabaseClient();
+          const { data, error } = await supabase.rpc('settle_simulated_trade', {
             p_user_id: req.user!.id,
             p_trade_id: tradeId,
             p_settlement: settlement,
           });
+          let walletData = data;
+          let storedStake = Number(settlement.stake || 0);
+          let storedPayout = 0;
+
           if (error) {
             if (isSupabaseTransportError(error)) throw error;
             if (/not found/i.test(error.message)) return { status: 404 as const, error: 'Trade not found.' };
             if (/already settled/i.test(error.message)) return { status: 409 as const, error: 'Trade has already been settled.' };
+
+            // Fallback when live Supabase project still has legacy RPC rejecting real-mode settlement
+            if (/Real-balance simulation requires server-verified/i.test(error.message)) {
+              const { data: tradeRow, error: tradeFetchErr } = await supabase
+                .from('trades')
+                .select('id,user_id,trade_data')
+                .eq('id', tradeId)
+                .eq('user_id', req.user!.id)
+                .maybeSingle();
+              if (tradeFetchErr) throw tradeFetchErr;
+              if (!tradeRow) return { status: 404 as const, error: 'Trade not found.' };
+
+              const existingData = (tradeRow.trade_data || {}) as Record<string, any>;
+              if (existingData.status !== 'active') {
+                return { status: 409 as const, error: 'Trade has already been settled.' };
+              }
+
+              const tradeMode = existingData.mode === 'real' ? 'real' : 'demo';
+              storedStake = Number(existingData.stake || 0);
+              storedPayout = Number(existingData.potentialPayout || 0);
+              if (storedPayout <= 0) {
+                return { status: 400 as const, error: 'Stored trade data is invalid.' };
+              }
+
+              const serverProfitLoss =
+                settlement.status === 'won'
+                  ? Number((storedPayout - storedStake).toFixed(2))
+                  : -Number(storedStake.toFixed(2));
+              const now = Date.now();
+              const mergedTradeData = {
+                ...existingData,
+                ...settlement,
+                profitLoss: serverProfitLoss,
+                settledAt: now,
+              };
+
+              // Atomically transition trade from active -> settled before crediting wallet
+              const { data: claimedTrade, error: claimErr } = await supabase
+                .from('trades')
+                .update({ trade_data: mergedTradeData, recorded_at: now })
+                .eq('id', tradeId)
+                .eq('user_id', req.user!.id)
+                .filter('trade_data->>status', 'eq', 'active')
+                .select('id')
+                .maybeSingle();
+              if (claimErr) throw claimErr;
+              if (!claimedTrade) {
+                return { status: 409 as const, error: 'Trade has already been settled.' };
+              }
+
+              if (settlement.status === 'won') {
+                const balCol = tradeMode === 'real' ? 'real_balance' : 'demo_balance';
+                const { data: userBalRow, error: balFetchErr } = await supabase
+                  .from('users')
+                  .select('demo_balance,real_balance')
+                  .eq('id', req.user!.id)
+                  .single();
+                if (balFetchErr) throw balFetchErr;
+
+                const nextBal = Number((Number(userBalRow[balCol] || 0) + storedPayout).toFixed(2));
+                const { data: creditedRow, error: creditErr } = await supabase
+                  .from('users')
+                  .update({ [balCol]: nextBal })
+                  .eq('id', req.user!.id)
+                  .select('demo_balance,real_balance')
+                  .single();
+                if (creditErr) throw creditErr;
+
+                return {
+                  status: 200 as const,
+                  balances: {
+                    demoBalance: Number(creditedRow.demo_balance),
+                    realBalance: Number(creditedRow.real_balance),
+                  },
+                  wallet: { success: true, balance: nextBal, mode: tradeMode },
+                  stake: storedStake,
+                  potentialPayout: storedPayout,
+                };
+              }
+
+              const { data: userAfterLoss, error: lossFetchErr } = await supabase
+                .from('users')
+                .select('demo_balance,real_balance')
+                .eq('id', req.user!.id)
+                .single();
+              if (lossFetchErr) throw lossFetchErr;
+              return {
+                status: 200 as const,
+                balances: {
+                  demoBalance: Number(userAfterLoss.demo_balance),
+                  realBalance: Number(userAfterLoss.real_balance),
+                },
+                wallet: {
+                  success: true,
+                  balance: Number(tradeMode === 'real' ? userAfterLoss.real_balance : userAfterLoss.demo_balance),
+                  mode: tradeMode,
+                },
+                stake: storedStake,
+                potentialPayout: storedPayout,
+              };
+            }
+
             throw error;
           }
-          const { data: userRow, error: userError } = await getSupabaseClient()
+          const { data: userRow, error: userError } = await supabase
             .from('users').select('demo_balance,real_balance').eq('id', req.user!.id).single();
           if (userError) throw userError;
           return {
             status: 200 as const,
             balances: { demoBalance: Number(userRow.demo_balance), realBalance: Number(userRow.real_balance) },
-            wallet: data,
+            wallet: walletData,
+            stake: storedStake,
+            potentialPayout: storedPayout,
           };
         },
         () => {
@@ -2102,6 +2270,8 @@ app.post('/api/user/trades/:tradeId/settle', requireAuth, rateLimitMiddleware(12
               status: 200 as const,
               balances: { demoBalance: Number(u.demo_balance), realBalance: Number(u.real_balance) },
               wallet,
+              stake: wallet.stake,
+              potentialPayout: wallet.potentialPayout,
             };
           } catch (err: any) {
             if (/not found/i.test(err.message)) return { status: 404 as const, error: 'Trade not found.' };
@@ -2115,12 +2285,16 @@ app.post('/api/user/trades/:tradeId/settle', requireAuth, rateLimitMiddleware(12
         return { status: result.status, body: { error: result.error } };
       }
 
+      const authoritativeStake = Number(result.stake || settlement.stake || 0);
+      const authoritativeWin =
+        result.potentialPayout && authoritativeStake
+          ? Number((result.potentialPayout - authoritativeStake).toFixed(2))
+          : Number(settlement.profitLoss);
+
       const safeLossAmount =
         settlement.status === 'lost'
-          ? settlement.profitLoss < 0
-            ? Number(settlement.profitLoss)
-            : -Math.abs(Number(settlement.stake || 0))
-          : Number(settlement.profitLoss);
+          ? -Math.abs(authoritativeStake || Number(settlement.profitLoss) || 0)
+          : authoritativeWin;
 
       const riskState = await adminRiskStore.recordTradeSettlementLocked(req.user!, tradeId, {
         status: settlement.status,

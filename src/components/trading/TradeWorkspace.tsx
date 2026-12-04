@@ -131,7 +131,10 @@ export const TradeWorkspace: React.FC<TradeWorkspaceProps> = ({
       ? { ...restoredBotSession.botConfig }
       : null
   );
-  const [stopReason, setStopReason] = useState<string>(restoredBotSession?.stopReason || '');
+  const [stopReason, setStopReason] = useState<string>(() => {
+    const restoredReason = restoredBotSession?.stopReason || '';
+    return /switch to demo account/i.test(restoredReason) ? '' : restoredReason;
+  });
   const [sessionStats, setSessionStats] = useState(
     restoredBotSession?.sessionStats || {
       realizedPnl: 0,
@@ -158,6 +161,10 @@ export const TradeWorkspace: React.FC<TradeWorkspaceProps> = ({
   );
   const adminRiskRef = useRef<AdminRiskState | null>(adminRiskState);
   const prevRiskHaltedRef = useRef<boolean>(Boolean(adminRiskRef.current?.halted));
+
+  useEffect(() => {
+    setStopReason((prev) => (/switch to demo account|sign in/i.test(prev) ? '' : prev));
+  }, [tradingMode]);
 
   useEffect(() => {
     return authClient.subscribeRiskState((rs) => {
@@ -270,12 +277,12 @@ export const TradeWorkspace: React.FC<TradeWorkspaceProps> = ({
       return;
     }
 
-    // 2. Enforce mode & balance validation
-    if (mode === 'real') {
+    // 2. Enforce auth & balance validation
+    if (mode === 'real' && !authClient.isAuthenticated()) {
       botStatusRef.current = 'stopped';
       setBotStatus('stopped');
       setBotPhase('STOPPED');
-      setStopReason('Switch to Demo account to run the automated bot.');
+      setStopReason('Please sign in before running automated trades on your Real account.');
       return;
     }
 
@@ -544,16 +551,42 @@ export const TradeWorkspace: React.FC<TradeWorkspaceProps> = ({
   };
 
   // Bot Controls
-  const handleStartBot = async (cfg: BotConfig) => {
+  const handleStartBot = async (cfg: BotConfig): Promise<boolean> => {
+    const mode = tradingModeRef.current;
+    const currentProfile = profileRef.current;
+    const availBal = mode === 'demo' ? currentProfile.demoBalance : currentProfile.realBalance;
+    const minStake = selectedMarketRef.current.minStake || 1;
+
+    if (mode === 'real' && !authClient.isAuthenticated()) {
+      const msg = 'Please sign in before running automated trades on your Real account.';
+      setStopReason(msg);
+      showToast('error', 'Sign In Required', msg);
+      return false;
+    }
+
+    if (cfg.stake < minStake) {
+      const msg = `Minimum stake for ${selectedMarketRef.current.displayName} is $${minStake}.00.`;
+      setStopReason(msg);
+      showToast('error', 'Invalid Stake', msg);
+      return false;
+    }
+
+    if (availBal < cfg.stake) {
+      const msg = `Insufficient funds: Available ${mode.toUpperCase()} balance ($${availBal.toFixed(2)}) cannot cover $${cfg.stake}.`;
+      setStopReason(msg);
+      showToast('error', 'Insufficient Funds', msg);
+      return false;
+    }
+
     try {
       if (authClient.isAuthenticated()) {
-        await authClient.startBotRiskSession(cfg.maxLoss, tradingModeRef.current);
+        await authClient.startBotRiskSession(cfg.maxLoss, mode);
       }
     } catch (error) {
       const msg = error instanceof Error ? error.message : 'Could not start protected bot session.';
       setStopReason(msg);
       showToast('error', 'Bot Not Started', msg);
-      return;
+      return false;
     }
 
     const newSessionId = `bot_sess_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
@@ -579,8 +612,9 @@ export const TradeWorkspace: React.FC<TradeWorkspaceProps> = ({
     showToast(
       'success',
       'Bot Active',
-      `Scanning ${activeMarketName} (${cfg.contractType}, TP: +$${cfg.targetProfit}, SL: -$${cfg.maxLoss}).`
+      `Scanning ${activeMarketName} (${mode.toUpperCase()} • ${cfg.contractType}, TP: +$${cfg.targetProfit}, SL: -$${cfg.maxLoss}).`
     );
+    return true;
   };
 
   const handleStopBot = () => {
@@ -831,6 +865,7 @@ export const TradeWorkspace: React.FC<TradeWorkspaceProps> = ({
               onManualTrade={handleManualTrade}
               adminRiskState={adminRiskState}
               onResetRiskPeriod={handleResetRiskPeriod}
+              externalBotConfig={botConfig}
             />
 
             {activeTrades.length > 0 && (
@@ -894,8 +929,9 @@ export const TradeWorkspace: React.FC<TradeWorkspaceProps> = ({
         initialOption={aiScannerInitialOption}
         onSelectMarket={applyMarketSelection}
         onPrepareBotConfig={(cfg, m) => {
+          storage.saveBotPreferences({ executionMode: 'automated', ...cfg });
           applyMarketSelection(m);
-          handleStartBot(cfg);
+          return handleStartBot(cfg);
         }}
         currentMarket={selectedMarket}
         tradingMode={tradingMode}

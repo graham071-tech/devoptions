@@ -1385,6 +1385,225 @@ async function runTests() {
     }
     console.log('✓ Admin Real balance manipulation, admin Withdraw Confirmed override & non-admin protections verified!');
 
+    // Test 18: Live (Real) Account Bot & Scanner Execution + Settlement + Risk Enforcement
+    console.log('\n[Test 18] Testing live (real) account automated bot trade placement, settlement & UI readiness...');
+    const t18Suffix = `${Date.now()}`.slice(-6);
+    const t18AdminId = `adm_realbot_${t18Suffix}`;
+    const t18AdminEmail = `francisgraham_realbot_${t18Suffix}@example.com`;
+    const t18Pass = 'RealBotTest2026!';
+    const t18Salt = crypto.randomBytes(16).toString('hex');
+    const t18Hash = crypto.scryptSync(t18Pass, t18Salt, 64).toString('hex');
+
+    localFallbackStore.insertUser({
+      id: t18AdminId,
+      email: t18AdminEmail,
+      phone: `+254777${t18Suffix}`,
+      password_hash: t18Hash,
+      salt: t18Salt,
+      role: 'admin',
+      email_verified: true,
+      phone_verified: true,
+      demo_balance: 10000,
+      real_balance: 200,
+      full_name: 'Real Bot Admin',
+      country: 'Kenya',
+      sound_enabled: true,
+      theme: 'dark',
+      created_at: Date.now(),
+    });
+
+    try {
+      const t18Login = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identifier: t18AdminEmail, password: t18Pass }),
+      });
+      assert.strictEqual(t18Login.status, 200);
+      const t18Token = (await t18Login.json()).token as string;
+      const t18Headers = {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${t18Token}`,
+      };
+
+      // Start bot risk session explicitly in real mode
+      const startRealBotRes = await fetch(`${baseUrl}/api/user/risk-protection/start`, {
+        method: 'POST',
+        headers: t18Headers,
+        body: JSON.stringify({ maxLoss: 50, mode: 'real' }),
+      });
+      assert.strictEqual(startRealBotRes.status, 200);
+      const startRealBotJson = await startRealBotRes.json();
+      assert.strictEqual(startRealBotJson.riskState.activeMode, 'real');
+      assert.strictEqual(startRealBotJson.riskState.botRunning, true);
+
+      // Place real-mode automated bot trade ($10 stake, 0.95 payout -> potentialPayout $19.50)
+      const realBotWinId = `bot_real_win_${t18Suffix}`;
+      const placeRealWinRes = await fetch(`${baseUrl}/api/user/trades/place`, {
+        method: 'POST',
+        headers: t18Headers,
+        body: JSON.stringify({
+          mode: 'real',
+          trade: {
+            id: realBotWinId,
+            symbol: 'R_100',
+            contractType: 'CALL',
+            stake: 10,
+            payoutRate: 0.95,
+            potentialPayout: 19.5,
+            entryTime: Date.now(),
+            entryPrice: 6125.4,
+            status: 'active',
+            profitLoss: 0,
+            mode: 'real',
+            durationTicks: 5,
+            remainingTicks: 5,
+            ticksRecorded: [6125.4],
+            botId: `bot_sess_${t18Suffix}`,
+          },
+        }),
+      });
+      assert.strictEqual(placeRealWinRes.status, 201, 'Real-account bot trade placement must succeed');
+      const placeRealWinJson = await placeRealWinRes.json();
+      assert.strictEqual(placeRealWinJson.balances.realBalance, 190, 'Real balance must deduct $10 stake');
+      assert.strictEqual(placeRealWinJson.balances.demoBalance, 10000, 'Demo balance must remain untouched');
+
+      // Settle as WIN -> realBalance credits +$19.50 -> $209.50
+      const settleRealWinRes = await fetch(`${baseUrl}/api/user/trades/${encodeURIComponent(realBotWinId)}/settle`, {
+        method: 'POST',
+        headers: t18Headers,
+        body: JSON.stringify({
+          status: 'won',
+          stake: 10,
+          profitLoss: 9.5,
+          exitPrice: 6128.9,
+          exitTime: Date.now(),
+          ticksRecorded: [6125.4, 6128.9],
+        }),
+      });
+      assert.strictEqual(settleRealWinRes.status, 200);
+      const settleRealWinJson = await settleRealWinRes.json();
+      assert.strictEqual(settleRealWinJson.balances.realBalance, 209.5, 'Winning real bot trade must credit payout');
+
+      // Duplicate settlement must return 409
+      const dupSettleRes = await fetch(`${baseUrl}/api/user/trades/${encodeURIComponent(realBotWinId)}/settle`, {
+        method: 'POST',
+        headers: t18Headers,
+        body: JSON.stringify({
+          status: 'won',
+          stake: 10,
+          profitLoss: 9.5,
+          exitPrice: 6128.9,
+          exitTime: Date.now(),
+          ticksRecorded: [6125.4, 6128.9],
+        }),
+      });
+      assert.strictEqual(dupSettleRes.status, 409, 'Duplicate real settlement must be rejected with 409');
+
+      // Place & settle LOST real-mode bot trade ($15 stake) -> realBalance becomes $194.50 and risk counter tracks loss
+      const realBotLossId = `bot_real_loss_${t18Suffix}`;
+      const placeRealLossRes = await fetch(`${baseUrl}/api/user/trades/place`, {
+        method: 'POST',
+        headers: t18Headers,
+        body: JSON.stringify({
+          mode: 'real',
+          trade: {
+            id: realBotLossId,
+            symbol: 'R_100',
+            contractType: 'PUT',
+            stake: 15,
+            payoutRate: 0.95,
+            potentialPayout: 29.25,
+            entryTime: Date.now(),
+            entryPrice: 6130.0,
+            status: 'active',
+            profitLoss: 0,
+            mode: 'real',
+            durationTicks: 5,
+            remainingTicks: 5,
+            ticksRecorded: [6130.0],
+            botId: `bot_sess_${t18Suffix}`,
+          },
+        }),
+      });
+      assert.strictEqual(placeRealLossRes.status, 201);
+      assert.strictEqual((await placeRealLossRes.json()).balances.realBalance, 194.5);
+
+      const settleRealLossRes = await fetch(`${baseUrl}/api/user/trades/${encodeURIComponent(realBotLossId)}/settle`, {
+        method: 'POST',
+        headers: t18Headers,
+        body: JSON.stringify({
+          status: 'lost',
+          stake: 15,
+          profitLoss: -15,
+          exitPrice: 6133.2,
+          exitTime: Date.now(),
+          ticksRecorded: [6130.0, 6133.2],
+        }),
+      });
+      assert.strictEqual(settleRealLossRes.status, 200);
+      const settleRealLossJson = await settleRealLossRes.json();
+      assert.strictEqual(settleRealLossJson.balances.realBalance, 194.5);
+      assert.strictEqual(settleRealLossJson.riskState.totalLosses, 1);
+      assert.strictEqual(settleRealLossJson.riskState.cumulativeLoss, 5.5);
+
+      // Ordinary user with $0 real balance attempting real-mode trade must get 409 Insufficient balance
+      const ordinaryRealFailRes = await fetch(`${baseUrl}/api/user/trades/place`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${reloginJson.token}`,
+        },
+        body: JSON.stringify({
+          mode: 'real',
+          trade: {
+            id: `usr_real_fail_${t18Suffix}`,
+            symbol: 'R_100',
+            contractType: 'CALL',
+            stake: 10,
+            payoutRate: 0.95,
+            potentialPayout: 19.5,
+            entryTime: Date.now(),
+            entryPrice: 6125.0,
+            status: 'active',
+            profitLoss: 0,
+            mode: 'real',
+            durationTicks: 5,
+            remainingTicks: 5,
+            ticksRecorded: [6125.0],
+          },
+        }),
+      });
+      assert.strictEqual(ordinaryRealFailRes.status, 409, 'Real trade exceeding real_balance must return 409');
+
+      // Verify frontend bot & workspace components no longer contain Demo-only bot restrictions
+      for (const relPath of [
+        'src/components/trading/SimpleBotPanel.tsx',
+        'src/components/trading/TradeWorkspace.tsx',
+        'src/components/bots/TradingBotsPage.tsx',
+      ]) {
+        const src = fs.readFileSync(path.resolve(process.cwd(), relPath), 'utf-8');
+        assert.ok(
+          !/Switch to Demo account to run the automated bot|Automated bots are restricted to Demo mode/i.test(src),
+          `Unexpected Demo-only bot block found in ${relPath}`
+        );
+      }
+    } finally {
+      localFallbackStore.deleteUser(t18AdminId);
+      const riskPath = path.resolve(process.cwd(), 'data', 'admin-risk.json');
+      if (fs.existsSync(riskPath)) {
+        try {
+          const raw = JSON.parse(fs.readFileSync(riskPath, 'utf-8'));
+          if (raw?.states?.[t18AdminId]) {
+            delete raw.states[t18AdminId];
+            fs.writeFileSync(riskPath, JSON.stringify(raw, null, 2));
+          }
+        } catch {
+          // ignore cleanup failure
+        }
+      }
+    }
+    console.log('✓ Live (real) account automated bot placement, settlement, balance accounting & UI readiness verified!');
+
     console.log('\n========================================');
     console.log('All API, Auth, Risk Protection & UI tests PASSED!');
     console.log('========================================\n');

@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { ContractType, Market } from '../../types/trading';
 import { storage } from '../../services/storage';
-import { AdminRiskState } from '../../services/authClient';
+import { authClient, AdminRiskState } from '../../services/authClient';
 import {
   Play,
   Square,
@@ -70,6 +70,7 @@ interface SimpleBotPanelProps {
   onManualTrade?: (type: ContractType, stake?: number, durationTicks?: number) => void;
   adminRiskState?: AdminRiskState | null;
   onResetRiskPeriod?: (maxLoss?: number) => Promise<void>;
+  externalBotConfig?: BotConfig | null;
 }
 
 export const SimpleBotPanel: React.FC<SimpleBotPanelProps> = ({
@@ -93,6 +94,7 @@ export const SimpleBotPanel: React.FC<SimpleBotPanelProps> = ({
   onManualTrade,
   adminRiskState,
   onResetRiskPeriod,
+  externalBotConfig,
 }) => {
   const [initialPrefs] = useState(() => storage.getBotPreferences());
   const [executionMode, setExecutionMode] = useState<TradingExecutionMode>(initialPrefs.executionMode);
@@ -106,6 +108,20 @@ export const SimpleBotPanel: React.FC<SimpleBotPanelProps> = ({
   const [isMarketDropdownOpen, setIsMarketDropdownOpen] = useState<boolean>(false);
   const [confirmingPeriodReset, setConfirmingPeriodReset] = useState<boolean>(false);
   const [resettingPeriod, setResettingPeriod] = useState<boolean>(false);
+
+  useEffect(() => {
+    setValidationError('');
+  }, [tradingMode]);
+
+  useEffect(() => {
+    if (!externalBotConfig) return;
+    setExecutionMode('automated');
+    setStake(externalBotConfig.stake);
+    setTargetProfit(externalBotConfig.targetProfit);
+    setMaxLoss(externalBotConfig.maxLoss);
+    setContractType(externalBotConfig.contractType);
+    setDurationTicks(externalBotConfig.durationTicks);
+  }, [externalBotConfig]);
 
   useEffect(() => {
     storage.saveBotPreferences({
@@ -165,8 +181,8 @@ export const SimpleBotPanel: React.FC<SimpleBotPanelProps> = ({
   const handleStart = () => {
     setValidationError('');
 
-    if (tradingMode === 'real') {
-      setValidationError('Switch to Demo account to run the automated bot.');
+    if (tradingMode === 'real' && !authClient.isAuthenticated()) {
+      setValidationError('Please sign in to run the automated bot on your Real account.');
       return;
     }
     if (adminRiskState?.enabled) {
